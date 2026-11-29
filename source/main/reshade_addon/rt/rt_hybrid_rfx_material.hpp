@@ -19,6 +19,7 @@ struct RtRfxTextureSource {
 using RtRfxTextureSources=std::array<RtRfxTextureSource,4>;
 
 RtRfxTextureSource RtResolveRfxTexture(const std::wstring&, const wchar_t* ns);
+void RtMarkHybridNamedSrvPending();
 void RtPublishPendingHybridNamedTextures();
 void RtRememberHybridRfxTextures(RtRfxTextureSources, unsigned named, unsigned resolved);
 

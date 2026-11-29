@@ -50,13 +50,14 @@ void InitEngineGlobals();
 
 namespace PortApi {
 
-HackerDevice         g_dev;
-FrameAnalysisContext g_ctx{ nullptr, nullptr };
-bool                 g_loaded = false;
-static unsigned      g_constants_generation = ~0u;
-unsigned             g_generation = 0;
-static EngineValues  g_step_inputs;               // what the step's [Present] started from: a redraw runs from the same
-static bool          g_step_inputs_taken = false; // ...for this load of the inis
+HackerDevice          g_dev;
+FrameAnalysisContext  g_ctx{ nullptr, nullptr };
+bool                  g_loaded = false;
+static unsigned       g_constants_generation = ~0u;
+std::atomic<unsigned> g_generation{ 0 };
+static std::atomic<long> g_published_tex_epoch{ 0 };
+static EngineValues   g_step_inputs;               // what the step's [Present] started from: a redraw runs from the same
+static bool           g_step_inputs_taken = false; // ...for this load of the inis
 
 FrameAnalysisContext* FrameAnalysisCtx()
 {
@@ -218,8 +219,9 @@ static bool HaveCommandList(const char* what)
 
 static void RunConstantsOnce()
 {
-    if (g_constants_generation == g_generation) return;
-    g_constants_generation = g_generation;
+    const unsigned cur_gen = g_generation.load(std::memory_order_acquire);
+    if (g_constants_generation == cur_gen) return;
+    g_constants_generation = cur_gen;
 
     RunCommandList(&g_dev, &g_ctx, &G->constants_command_list, nullptr, false);
     G->user_config_dirty = false;
@@ -227,7 +229,7 @@ static void RunConstantsOnce()
 
     logger::write("PORT: [Constants] applied (generation %u) -- persisted globals from d3dx_user.ini "
                   "are now live; hotkey toggles have a value to hold",
-        g_generation);
+        cur_gen);
 }
 
 static void FrameDriverClock()
@@ -243,10 +245,7 @@ static void FrameDriverClock()
 
 static void BumpGeneration()
 {
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    volatile unsigned& gen = g_generation;
-    gen = gen + 1;
-    std::atomic_thread_fence(std::memory_order_seq_cst);
+    g_generation.fetch_add(1, std::memory_order_acq_rel);
 }
 
 static void BeginDeferredReload()
@@ -428,7 +427,7 @@ void RunSiblingHashMarkers(unsigned ib_hash)
         }
         if (!markers.empty()) {
             logger::probe("WWMI-LOAD phase=sibling-hash-markers generation=%u ib_hash=%08x count=%zu first='%ls'",
-                g_generation, ib_hash, markers.size(), markers.front()->ini_section.c_str());
+                g_generation.load(std::memory_order_acquire), ib_hash, markers.size(), markers.front()->ini_section.c_str());
         }
         cit = s_cache.emplace(ib_hash, std::move(markers)).first;
     }
@@ -925,7 +924,11 @@ EngineScope::~EngineScope()
 
 unsigned LoadGeneration()
 {
-    return g_generation;
+    return g_generation.load(std::memory_order_acquire);
+}
+void BumpPublishedTextureEpoch()
+{
+    g_published_tex_epoch.fetch_add(1, std::memory_order_release);
 }
 long WrapResourcesCreated()
 {
@@ -933,7 +936,7 @@ long WrapResourcesCreated()
     long d = 0;
     long l = 0;
     MigotoPort::WrapStats(&c, &d, &l);
-    return c;
+    return c + g_published_tex_epoch.load(std::memory_order_acquire);
 }
 long WrapChurn()
 {

@@ -172,6 +172,11 @@ static void RtPackWorldFrame(command_queue* queue,swapchain* sc,bool at_present)
     PortProbeTick(queue,sc);
     WWMI_RtModDrainDetection_v1();
     EngineFrameTick(queue,sc,at_present);
+    {
+        const bool detached_done = MigotoPort::PollDetachedUploadCompletions();
+        const bool deferred_pub = g_tex_defer.PublishReady();
+        if (detached_done || deferred_pub) RtMarkHybridNamedSrvPending();
+    }
     if(PortApi::RtPackConfigReady()) {
         static unsigned prepared_generation=~0u;
         const unsigned gen=PortApi::LoadGeneration();

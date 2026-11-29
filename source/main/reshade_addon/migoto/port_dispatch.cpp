@@ -1129,7 +1129,10 @@ ID3D12Resource* SelectTextureOverride(uint32_t texture_hash, bool* cacheable)
         if (!SelectsResource(to) || ModSwitchedOff(to)) continue;
         if (!RunSelection(to, picked) && cacheable) *cacheable = false;
     }
-    if (!picked) return nullptr;
+    if (!picked || MigotoPort::IsDetachedUploadNotReady(picked)) {
+        if (picked && cacheable) *cacheable = false;
+        return nullptr;
+    }
 
     MigotoPort::WrapResource* wr = MigotoPort::AsWrapResource(picked);
     return wr ? wr->dx12 : nullptr;
@@ -1182,7 +1185,10 @@ ID3D12Resource* SelectTextureOverrideNs(uint32_t texture_hash, const wchar_t* ns
         if (!RunSelection(to, picked) && cacheable) *cacheable = false;
     }
     if (!own) return SelectTextureOverride(texture_hash, cacheable);
-    if (!picked) return nullptr;
+    if (!picked || MigotoPort::IsDetachedUploadNotReady(picked)) {
+        if (picked && cacheable) *cacheable = false;
+        return nullptr;
+    }
     MigotoPort::WrapResource* wr = MigotoPort::AsWrapResource(picked);
     return wr ? wr->dx12 : nullptr;
 }

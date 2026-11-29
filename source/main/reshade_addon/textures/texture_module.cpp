@@ -274,6 +274,11 @@ D3D12_CPU_DESCRIPTOR_HANDLE WclModSrvByResourceFq(const std::wstring& res_fq)
 }
 static std::atomic<bool> s_hybrid_named_srv_pending{false};
 
+void RtMarkHybridNamedSrvPending()
+{
+    s_hybrid_named_srv_pending.store(true, std::memory_order_release);
+}
+
 void RtPublishPendingHybridNamedTextures()
 {
     if (!s_hybrid_named_srv_pending.exchange(false, std::memory_order_acq_rel)) return;
@@ -294,8 +299,9 @@ static int RfxStoreIndex(ID3D12Resource* res, bool* missing_named_srv)
         if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Format == DXGI_FORMAT_UNKNOWN)
             return index;
         // FindCustomResource already feeds the normal deferred DDS loader.
-        // Request descriptor publication only when it has a real resource.
+        // Request descriptor publication only when it has a real, ready resource.
         *missing_named_srv = true;
+        PortApi::BumpPublishedTextureEpoch();
         s_hybrid_named_srv_pending.store(true, std::memory_order_release);
     }
     return index;

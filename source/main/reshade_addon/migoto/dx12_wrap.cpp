@@ -248,9 +248,12 @@ void RegisterInputLayout(void* iface, InputLayoutDesc* l)
 
 void UnregisterWrap(void* iface)
 {
-    std::lock_guard<std::mutex> l(Mtx());
-    Map().erase(iface);
-    g_wrap_gen.fetch_add(1, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> l(Mtx());
+        Map().erase(iface);
+        g_wrap_gen.fetch_add(1, std::memory_order_release);
+    }
+    ForgetUploadTicket(iface);
 }
 
 WrapResource* AsWrapResource(void* p)

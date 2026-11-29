@@ -182,10 +182,14 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateTexture1D(const D3D11_TEXTURE1D_DESC
     WrapTexture1D* w = new WrapTexture1D();
     w->dx12 = res;
     w->desc = *pDesc;
-    if (pInitialData)
-        QueueTextureUpload(w, pInitialData,
+    if (pInitialData &&
+        !QueueTextureUploadChecked(w, pInitialData,
             (pDesc->MipLevels ? pDesc->MipLevels : 1) *
-                (pDesc->ArraySize ? pDesc->ArraySize : 1));
+                (pDesc->ArraySize ? pDesc->ArraySize : 1),
+            0, /*is_fresh_create=*/true)) {
+        w->Release();
+        return E_OUTOFMEMORY;
+    }
     if (pp)
         *pp = w;
     else
@@ -316,10 +320,14 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateTexture2D(const D3D11_TEXTURE2D_DESC
     WrapTexture2D* w = new WrapTexture2D();
     w->dx12 = res;
     w->desc = *pDesc;
-    if (pInitialData)
-        QueueTextureUpload(w, pInitialData,
+    if (pInitialData &&
+        !QueueTextureUploadChecked(w, pInitialData,
             (pDesc->MipLevels ? pDesc->MipLevels : 1) *
-                (pDesc->ArraySize ? pDesc->ArraySize : 1));
+                (pDesc->ArraySize ? pDesc->ArraySize : 1),
+            0, /*is_fresh_create=*/true)) {
+        w->Release();
+        return E_OUTOFMEMORY;
+    }
     if (timed) {
         QueryPerformanceCounter(&t2);
         const double ms = 1000.0 / (double)tq.QuadPart;
@@ -371,8 +379,12 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateTexture3D(const D3D11_TEXTURE3D_DESC
     WrapTexture3D* w = new WrapTexture3D();
     w->dx12 = res;
     w->desc = *pDesc;
-    if (pInitialData)
-        QueueTextureUpload(w, pInitialData, pDesc->MipLevels ? pDesc->MipLevels : 1);
+    if (pInitialData &&
+        !QueueTextureUploadChecked(w, pInitialData, pDesc->MipLevels ? pDesc->MipLevels : 1,
+            0, /*is_fresh_create=*/true)) {
+        w->Release();
+        return E_OUTOFMEMORY;
+    }
     if (pp)
         *pp = w;
     else

@@ -1,4 +1,5 @@
 #include "rt_cpu_profile.hpp"
+#include "tex_upload_policy.hpp"
 #include <dxgi1_4.h>
 #include "../observation/binding_client/wwmi_binding_client.hpp"
 // present_engine.cpp -- their engine's frame: the load probe on a new parse, and [Present] run with a command
@@ -34,9 +35,13 @@ struct PresentPass {
     Microsoft::WRL::ComPtr<ID3D12Fence>               fence;
     HANDLE                                            ev = nullptr;
     uint64_t                                          counter = 0;
+    uint64_t                                          last_submitted = 0;
     uint64_t                                          slot_fence[kRing] = {};
     UINT                                              slot = 0;
     bool                                              ready = false;
+
+    ID3D12Fence* Fence() const { return fence.Get(); }
+    uint64_t     LastSubmittedValue() const { return last_submitted; }
 
     bool Init(ID3D12Device* dev)
     {
@@ -58,16 +63,21 @@ struct PresentPass {
         ready = (ev != nullptr);
         return ready;
     }
-    ID3D12GraphicsCommandList* Begin()
+    ID3D12GraphicsCommandList* Begin(bool wait_if_busy = true)
     {
         if (!ready) return nullptr;
         slot = (UINT)(counter % kRing);
         const UINT64 required = slot_fence[slot];
-        { rt_cpu::Scope wait(rt_cpu::present_wait); WaitForFence(fence.Get(), required, ev, 2000); }
+        if (wait_if_busy) {
+            rt_cpu::Scope wait(rt_cpu::present_wait);
+            WaitForFence(fence.Get(), required, ev, 2000);
+        }
         const UINT64 completed = fence->GetCompletedValue();
         if (completed == UINT64_MAX || completed < required) {
-            static std::atomic<bool> reported{ false };
-            if (!reported.exchange(true)) { char note[160]; std::snprintf(note, sizeof(note), "RT-PRESENT slot=%u required=%llu completed=%llu", slot, (unsigned long long)required, (unsigned long long)completed); reshade::log::message(reshade::log::level::warning, note); }
+            if (wait_if_busy) {
+                static std::atomic<bool> reported{ false };
+                if (!reported.exchange(true)) { char note[160]; std::snprintf(note, sizeof(note), "RT-PRESENT slot=%u required=%llu completed=%llu", slot, (unsigned long long)required, (unsigned long long)completed); reshade::log::message(reshade::log::level::warning, note); }
+            }
             return nullptr;
         }
         if (FAILED(alloc[slot]->Reset())) return nullptr;
@@ -79,6 +89,7 @@ struct PresentPass {
     }
     HRESULT Submit(ID3D12CommandQueue* game_queue)
     {
+        last_submitted = 0;
         if (!ready || !game_queue) return E_POINTER;
         rt_cpu::Scope submit(rt_cpu::present_submit);
         HotPath::GpuOwnListEnd(cl.Get(), game_queue);
@@ -96,8 +107,16 @@ struct PresentPass {
         RemovalPin::OnExecute(g_d3d12_device, cl.Get(), (int)D3D12_COMMAND_LIST_TYPE_DIRECT,
             (int)game_queue->GetDesc().Type, "present-pass submit");
         game_queue->ExecuteCommandLists(1, lists);
-        slot_fence[slot] = ++counter;
-        game_queue->Signal(fence.Get(), slot_fence[slot]);
+        const uint64_t next_val = counter + 1;
+        const HRESULT  sig_hr = game_queue->Signal(fence.Get(), next_val);
+        if (FAILED(sig_hr)) {
+            logger::write("PRESENTPASS: Signal FAILED hr=%08lX queue=%p val=%llu",
+                (unsigned long)sig_hr, (void*)game_queue, (unsigned long long)next_val);
+            return sig_hr;
+        }
+        counter = next_val;
+        slot_fence[slot] = next_val;
+        last_submitted = next_val;
         IbHash::Submitted(fence.Get(), slot_fence[slot]); // the hash recorded into this list completes with it
         g_gpu_timer.FrameSubmitted(fence.Get(), slot_fence[slot], game_queue);
         HotPath::GpuFrameSubmitted(fence.Get(), slot_fence[slot], game_queue);
@@ -261,14 +280,15 @@ static void ObservePresentFocus(swapchain* sc, HWND hwnd, RtForegroundSample sam
 void EngineRedrawTick(command_queue* queue, swapchain* sc)
 {
     PROF(PROF_EngineTick);
-    if (!g_wwmi_geom || !g_present_pass.Init(g_d3d12_device)) return;
+    if (!g_wwmi_geom) return;
     float rw = 0;
     float rh = 0;
     bool  focused = false;
     GameClient(rw, rh, focused);
-    ID3D12GraphicsCommandList* const present_cl = g_present_pass.Begin();
-    if (!present_cl) return;
     std::lock_guard l(g_engine_frame_mtx);
+    if (!g_present_pass.Init(g_d3d12_device)) return;
+    ID3D12GraphicsCommandList* const present_cl = g_present_pass.Begin(/*wait_if_busy=*/false);
+    if (!present_cl) return;
     auto* const     dev12 = (ID3D12Device*)sc->get_device()->get_native();
     auto* const q12 = (ID3D12CommandQueue*)queue->get_native();
     PortApi::SetFrameContext(dev12, present_cl, q12, (unsigned)rw, (unsigned)rh, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN,
@@ -280,7 +300,7 @@ void EngineRedrawTick(command_queue* queue, swapchain* sc)
         if (const void* gq = g_claim_exec_queue.load(std::memory_order_relaxed))
             subq = reinterpret_cast<ID3D12CommandQueue*>(const_cast<void*>(gq));
     if (g_present_flush_immediate_first && MigotoPort::OwnListDrawsIssued() != own_draws_before) queue->flush_immediate_command_list();
-    MigotoPort::FlushPendingUploads(present_cl);
+    MigotoPort::FlushPendingUploads(present_cl, /*allow_detached_world=*/false);
     MigotoPort::BackBufferRestore(present_cl, D3D12_RESOURCE_STATE_PRESENT);
     g_present_pass.Submit(subq);
     PortApi::SetFrameContext(dev12, nullptr, q12, (unsigned)rw, (unsigned)rh, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN,
@@ -554,13 +574,24 @@ void EngineFrameTick(command_queue* queue, swapchain* sc, bool bind_back_buffer)
             const bool x34 = g_present_flush_immediate_first &&
                 MigotoPort::OwnListDrawsIssued() != own_draws_before;
             if (x34) queue->flush_immediate_command_list();
-            MigotoPort::FlushPendingUploads(present_cl);
+            const bool on_game_queue = wwmi::tex_upload_policy::ShouldDrainDetachedOnEngineFrame(
+                bind_back_buffer,
+                g_frame_end_armed.load(std::memory_order_relaxed),
+                g_game_submit_queue.load(std::memory_order_relaxed),
+                reinterpret_cast<uint64_t>(subq));
+            MigotoPort::FlushPendingUploads(present_cl, on_game_queue);
             IbHash::Record(present_cl); // the frame's one mesh hash rides this list: no second queue, no second signal
             // Leave the back buffer as ReShade's effects and next frame's game barriers expect it.
             MigotoPort::BackBufferRestore(present_cl, D3D12_RESOURCE_STATE_PRESENT);
             HotPath::GpuBracketEnd(present_cl, present_hp);
             g_gpu_timer.End(present_cl, present_gt);
             const HRESULT pd_close = pass.Submit(subq);
+            if (on_game_queue) {
+                if (SUCCEEDED(pd_close) && pass.Fence() && pass.LastSubmittedValue() > 0)
+                    MigotoPort::CommitDetachedUploadsOnFence(present_cl, pass.Fence(), pass.LastSubmittedValue());
+                else
+                    MigotoPort::AbortRecordedDetachedUploads(present_cl);
+            }
             if (pd_probe) {
                 logger::write("PRESENTDRAW frame f=%u present_cl=%p close_hr=%08lX queue=%p (on_present queue %p) "
                               "bb=%p index=%u observed_state=0x%x swapchain=%p color_space=%u x34_flushed=%d",

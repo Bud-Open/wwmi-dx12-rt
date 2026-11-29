@@ -144,10 +144,9 @@ void SetVarSlot(float* slot, float value)
 
 bool VarSlotHolds(const float* slot, unsigned gen, float value)
 {
-    const volatile unsigned& live_gen = g_generation;
-    if (!slot || gen != live_gen) return false;
+    if (!slot || gen != g_generation.load(std::memory_order_acquire)) return false;
     const float held = *static_cast<const volatile float*>(slot);
-    return gen == live_gen && memcmp(&held, &value, sizeof value) == 0;
+    return gen == g_generation.load(std::memory_order_acquire) && memcmp(&held, &value, sizeof value) == 0;
 }
 
 ID3D12Resource* FindCustomResource(const wchar_t* fq_name)
@@ -160,6 +159,7 @@ ID3D12Resource* FindCustomResource(const wchar_t* fq_name)
     DeferTexture(&it->second);
     it->second.Substantiate(g_dev.GetPassThroughOrigDevice1(),
         (D3D11_BIND_FLAG)0, (D3D11_RESOURCE_MISC_FLAG)0);
+    if (MigotoPort::IsDetachedUploadNotReady(it->second.resource)) return nullptr;
     MigotoPort::WrapResource* wr = MigotoPort::AsWrapResource(it->second.resource);
     return wr ? wr->dx12 : nullptr;
 }
@@ -170,6 +170,7 @@ ID3D12Resource* CustomResourceDx12(const void* custom)
     if (!g_loaded || !custom) return nullptr;
     CustomResource* r = const_cast<CustomResource*>(static_cast<const CustomResource*>(custom));
     r->Substantiate(g_dev.GetPassThroughOrigDevice1(), (D3D11_BIND_FLAG)0, (D3D11_RESOURCE_MISC_FLAG)0);
+    if (MigotoPort::IsDetachedUploadNotReady(r->resource)) return nullptr;
     MigotoPort::WrapResource* wr = MigotoPort::AsWrapResource(r->resource);
     return wr ? wr->dx12 : nullptr;
 }
@@ -336,6 +337,7 @@ void LoadDeferredNow(CustomResource* r)
     r->resource = res;
     r->device = g_dev.GetPassThroughOrigDevice1();
     r->is_null = false;
+    BumpPublishedTextureEpoch();
     MigotoPort::BumpSelectionInputs();
     const auto& names = CustomResourceNameIndex();
     const auto  n = names.find(r);
@@ -360,10 +362,10 @@ ID3D11Resource* LoadDeferredTexture(const DeferredTexture& t)
     return SUCCEEDED(hr) ? res : nullptr;
 }
 
-bool PublishDeferredTexture(const wchar_t* fq_name, ID3D11Resource* res)
+bool PublishDeferredTextureForGeneration(const wchar_t* fq_name, ID3D11Resource* res, unsigned expected_gen)
 {
     std::lock_guard<std::recursive_mutex> engine_lk(EngineLock());
-    if (!g_loaded || !fq_name || !res) return false;
+    if (!g_loaded || !fq_name || !res || g_generation.load(std::memory_order_acquire) != expected_gen) return false;
     auto it = customResources.find(fq_name);
     if (it == customResources.end() || it->second.resource || it->second.view) return false;
     CustomResource& r = it->second;
@@ -371,8 +373,23 @@ bool PublishDeferredTexture(const wchar_t* fq_name, ID3D11Resource* res)
     r.device = g_dev.GetPassThroughOrigDevice1();
     r.is_null = false; // LoadFromFile's outcome
     g_deferred_pending.erase(&r);
+    BumpPublishedTextureEpoch();
     MigotoPort::BumpSelectionInputs();
     return true;
+}
+
+bool PublishDeferredTexture(const wchar_t* fq_name, ID3D11Resource* res)
+{
+    return PublishDeferredTextureForGeneration(fq_name, res, LoadGeneration());
+}
+
+void ClearDeferredTexturePending(const wchar_t* fq_name, unsigned expected_gen)
+{
+    std::lock_guard<std::recursive_mutex> engine_lk(EngineLock());
+    if (!g_loaded || !fq_name || g_generation.load(std::memory_order_acquire) != expected_gen) return;
+    auto it = customResources.find(fq_name);
+    if (it == customResources.end()) return;
+    g_deferred_pending.erase(&it->second);
 }
 
 // This ini load's .dds [Resource]s, under the engine lock.
@@ -454,6 +471,7 @@ bool SwapTextureResource(const wchar_t* fq_name, ID3D11Resource* was, ID3D11Reso
         r.view = nullptr;
     }
     r.is_null = false;
+    BumpPublishedTextureEpoch();
     MigotoPort::BumpSelectionInputs();
     return true;
 }
@@ -540,6 +558,7 @@ bool EvictTexture(const wchar_t* fq_name, ID3D11Resource* was)
     r.is_null = true;
     r.substantiated = false;
     g_deferred_pending.erase(&r);
+    BumpPublishedTextureEpoch();
     MigotoPort::BumpSelectionInputs();
     return true;
 }
@@ -550,6 +569,7 @@ void ForEachCustomResource(void (*cb)(const wchar_t*, const wchar_t*, int, bool,
     if (!g_loaded || !cb) return;
     std::lock_guard<std::recursive_mutex> engine_lk(EngineLock());
     for (auto& kv : customResources) {
+        if (MigotoPort::IsDetachedUploadNotReady(kv.second.resource)) continue;
         MigotoPort::WrapResource* wr = MigotoPort::AsWrapResource(kv.second.resource);
         ID3D12Resource*           dx12 = wr ? wr->dx12 : nullptr;
         if (want && !want(dx12, user)) continue;

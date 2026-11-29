@@ -17,6 +17,7 @@
 #include "../textures/tex_replace.h"
 #include "../textures/tex_budget.h"
 #include "../textures/tex_encode.h"
+#include "../textures/tex_defer.h"
 
 #include "rt_pack_frame.h"
 #include "pack-frame.inc"
@@ -206,6 +207,11 @@ static void FrameStep(command_queue* queue, swapchain* sc, bool at_present)
     }
     ModLoader::Tick();
     if (!g_skip_engine_tick) EngineFrameTick(queue, sc, at_present);
+    {
+        const bool detached_done = MigotoPort::PollDetachedUploadCompletions();
+        const bool deferred_pub = g_tex_defer.PublishReady();
+        if (detached_done || deferred_pub) RtMarkHybridNamedSrvPending();
+    }
     StartRemovalWatchdog(sc);
     g_buffer_reloc.Sweep(sc->get_device());
     ModTexturesTick();

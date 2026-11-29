@@ -2,6 +2,7 @@
 #include "port_api.h"
 #include "CommandList.h" // research local snapshot value type
 #include <DirectXMath.h>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -16,10 +17,10 @@ class CustomResource;
 namespace PortApi {
 
 // The one device/context pair their engine runs against, and whether a config is loaded (port_api.cpp).
-extern HackerDevice         g_dev;
-extern FrameAnalysisContext g_ctx;
-extern bool                 g_loaded;
-extern unsigned             g_generation; // bumped on every (re)load
+extern HackerDevice          g_dev;
+extern FrameAnalysisContext  g_ctx;
+extern bool                  g_loaded;
+extern std::atomic<unsigned> g_generation; // bumped on every (re)load
 
 // Their engine assumes the immediate context's single thread; every call in holds this.
 std::recursive_mutex& EngineLock();

@@ -114,6 +114,7 @@ static void on_destroy_device(device*)
     g_tex_defer.Stop();
     g_tex_gc.Stop();
     g_tex_replace.Stop();
+    MigotoPort::UploadDeviceShutdown();
     PortApi::SaveSettingsOnExit();
 }
 

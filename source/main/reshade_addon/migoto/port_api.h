@@ -297,6 +297,9 @@ struct DeferredTexture {
 void            SetTextureDeferral(bool (*sink)(const DeferredTexture& t, void* user), void* user);
 ID3D11Resource* LoadDeferredTexture(const DeferredTexture& t);
 bool            PublishDeferredTexture(const wchar_t* fq_name, ID3D11Resource* res);
+bool            PublishDeferredTextureForGeneration(const wchar_t* fq_name, ID3D11Resource* res, unsigned expected_gen);
+void            ClearDeferredTexturePending(const wchar_t* fq_name, unsigned expected_gen);
+void            BumpPublishedTextureEpoch();
 // This thread's section run bound a slot to a texture still loading in the background, whatever its namespace: its
 // null is "not yet". Cleared as a section run starts.
 void ClearBoundLoading();
