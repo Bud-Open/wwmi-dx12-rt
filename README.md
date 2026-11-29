@@ -16,21 +16,23 @@ Built on [`lekarsenten/wwmi-dx12`](https://github.com/lekarsenten/wwmi-dx12) (`G
 
 ## Key Features
 
-- **Native DX12 + Hardware Ray Tracing + Frame Generation**: Character mods render cleanly across hybrid raster passes and DXR ray-traced reflections/GI while keeping DLSS Frame Generation and 4K UHD intact—no downgrade to HD and no fallback to DX11.
+- **Native DX12 + Hardware Ray Tracing + Frame Generation**: Character mods render cleanly across hybrid raster passes and DXR ray-traced reflections/GI while keeping DLSS Frame Generation and 4K UHD intact—no downgrade to HD and no fallback to DX11. Asynchronous mod texture uploads are isolated to the game render queue with fence-gated publication to prevent black hair/face textures under Frame Generation.
 - **Compatible with Existing WWMI Mods**: Directly loads standard `WWMI` trees (`d3dx.ini`, `Core/WWMI/`, `Mods/RabbitFX/`, `Mods/*/`, and nested mod collections managed by `XXMI Launcher` or `IMM`) without converting mod files.
 - **Native texture filters (A23, on by default)**: 3Dmigoto v1.3.3 `[Filter]` / `dHash` matching and WWMI 1.2.2 Core's `Helpers.ini` `ps->srv_*` queries work in both DX12 Raster and DX12 RT.
 - **Live Controls That Actually Work in RT Mode**:
   - **`F10`**: Hot-reload all mods and `.ini` files in-game without restarting.
   - **`F6`**: Live toggle between modded and vanilla rendering across both hybrid raster and DXR reflections.
   - **`Home`**: ReShade overlay with live `wwmi-dx12` RT status (`DX12 Ray Tracing + Hybrid Raster active`) and active mod count.
-- **Install Once, Launch Normally**:
-  - **Windows (Official Kuro Launcher / Steam)**: Mount once with the standalone Win32 GUI setup tool, then launch *Wuthering Waves* directly from the official launcher or Steam.
+- **Install Once, Launch Normally & Update In-App**:
+  - **Windows (Official Kuro Launcher / Steam)**: Mount once with the zero-dependency bilingual Obsidian Win32 GUI setup tool (auto-matches your Windows language, or pass `--lang en|zh`), then launch *Wuthering Waves* directly from the official launcher or Steam.
   - **Linux / SteamOS / Steam Deck (Proton)**: Mount once via GUI or CLI, set Steam Launch Options once (`WINEDLLOVERRIDES="dxgi=n,b" %command%`), and click **Play** in Steam.
-- **2-File Zero-Pollution External Mount (`BasePath`)**:
+  - **Seamless In-App Updates & One-Click Rollback (`v1.0.5+`)**: Setup asynchronously checks `releases/latest/download/update-manifest.json` on launch (silent when offline; toggleable anytime under **More → Auto-check updates on launch**). Updates download, verify SHA-256 digests, and deploy into isolated `versions/<ver>/` slots in place—preserving `WWMI/` mods, caches, custom `ReShade.ini` / `wwmi_dx12.ini`, third-party `*.addon64` add-ons, and Linux `LD_PRELOAD` paths—with one-click rollback anytime.
+- **100% Offline Game Runtime & 2-File Zero-Pollution Mount (`BasePath`)**:
+  - Upstream ReShade's update check and `wininet.lib` are removed: all in-game binaries (`dxgi.dll`, `wwmi_dx12.addon64`, `zz_wwmi_rt_pack.addon64`) remain **100% offline with zero network calls**.
   - Places only **2 bootstrap files** (`dxgi.dll` + 2-line redirect `ReShade.ini`) inside `Client/Binaries/Win64/`, guarded by an executable allowlist (`Client-Win64-Shipping.exe` only—never hooks launcher executables).
   - Add-ons (`.addon64`), RT shaders, `wwmi_dx12.ini`, caches, persistent toggles (`runtime/d3dx_user.ini`), and rotated logs stay **outside the game directory** (zero runtime writes to `Win64`).
   - **Non-destructive uninstall**: Ledger-verified rollback stages only the 2 owned files and refuses to overwrite unrelated third-party `dxgi.dll` / `ReShade.ini` files.
-- **Self-Contained Open-Source Build Chain**: `CMake + Ninja` builds on Windows and Linux cross-compile with **zero proprietary Nektra linkage** (`NktHookLib64.lib` removed) and full reproducible `BUILD-PROVENANCE.json` + third-party license bundles.
+- **Self-Contained Open-Source Build Chain**: `CMake + Ninja` builds on Windows and Linux cross-compile with **zero proprietary Nektra linkage** (`NktHookLib64.lib` removed) and full reproducible `BUILD-PROVENANCE.json`, `SHA256SUMS.txt`, `update-manifest.json`, and third-party license bundles.
 
 ---
 
@@ -102,14 +104,15 @@ Download the latest portable archive from **[GitHub Releases](https://github.com
 ### 1. Windows (Official Kuro Launcher & Steam)
 
 1. Extract `WWMI-DX12-RT-win64.zip` to a fixed folder **outside** the game directory (for example `D:\Tools\WWMI-DX12-RT`—never extract directly into `Client\Binaries\Win64`).
-2. Double-click **`WWMI-DX12-RT-Setup.exe`** (single-file, zero-dependency native Win32 GUI):
+2. Double-click **`WWMI-DX12-RT-Setup.exe`** (single-file, zero-dependency bilingual Obsidian Win32 GUI):
    - Auto-detects *Wuthering Waves* across the official Kuro Launcher and Steam libraries (click **Browse** for custom paths).
    - Auto-links `%AppData%\XXMI Launcher\WWMI` (or click **Init Skeleton** and copy `WWMI-Package`'s `Core/` inside).
    - Click **Install & Enable**, then close the window once it reports success.
 3. **Play**: Open the official **Kuro Launcher** or **Steam** as usual and start the game in **DirectX 12** mode.
-4. **Upgrade / Uninstall**:
-   - **Upgrade**: Extract the new ZIP over your existing external folder (keeping `runtime\install-ledger.json`) and click **Install & Enable**, or click **Uninstall / Restore** in the old folder before switching directories.
-   - **Uninstall**: Click **Uninstall / Restore** at any time to restore a clean `Win64` directory. Uninstall before moving to a different game install folder.
+4. **In-App Update, Side-by-Side Upgrade, Rollback & Uninstall**:
+   - **In-App Seamless Update (`v1.0.5+`)**: Simply open `WWMI-DX12-RT-Setup.exe`; when a newer release is available, click **Update Now** on the banner (or run `WWMI-DX12-RT-Setup.exe --cli update`) to download, verify SHA-256, and switch version slots in place without moving folders or shortcuts.
+   - **Side-by-Side Upgrade (incl. from `v1.0.2`–`v1.0.4`)**: Extract the new ZIP into a separate folder and run its `WWMI-DX12-RT-Setup.exe` to verify and migrate your `ReShade.ini`, `wwmi_dx12.ini`, caches, and third-party `*.addon64` while keeping the old folder intact.
+   - **One-Click Rollback & Uninstall**: Use **More → Roll Back** (`--cli rollback`) anytime to return to the previous version, or click **Uninstall** to restore a clean `Win64` directory. Uninstall before moving to a different game install folder.
 
 ### 2. Linux / SteamOS / Steam Deck (Proton)
 
@@ -121,9 +124,12 @@ Download the latest portable archive from **[GitHub Releases](https://github.com
    # Optional: create a desktop application menu entry
    ./wwmi-dx12-setup desktop-entry
 
-   # Or CLI mode: doctor / install / uninstall
+   # Or CLI mode: doctor / install / check-update / update / rollback / uninstall
    ./wwmi-dx12-setup doctor
    ./wwmi-dx12-setup install --init-missing-wwmi
+   ./wwmi-dx12-setup check-update
+   ./wwmi-dx12-setup update        # in-place slot update; keeps LD_PRELOAD path unchanged
+   ./wwmi-dx12-setup rollback      # one-click rollback to previous version
    ./wwmi-dx12-setup uninstall
    ```
 2. **One-Time Steam Launch Options** (**Steam → Wuthering Waves → Properties → Launch Options**):
@@ -152,6 +158,8 @@ Download the latest portable archive from **[GitHub Releases](https://github.com
   - Both legacy `WWMI 1.1.0` and newer `WWMI 1.2.2+` core packages work out of the box. Native texture filters replace the DX11-only `XXMI DLL v1.3.3+` requirement in DX12, while genuine mod version warnings remain dismissible with **`X`**.
 - **Legacy Hash Mod textures mis-match on 4K UHD (`-krqlv=uhd`)**
   - Route 3 automatically learns and caches matches online; for stubborn legacy mods, use the offline hash-free migrator and seed tools documented in [`tools/README.md`](./tools/README.md).
+- **Does WWMI-DX12-RT connect to the internet?**
+  - The in-game runtime (`dxgi.dll`, `wwmi_dx12.addon64`, `zz_wwmi_rt_pack.addon64`) is **100% offline** with zero networking code. Only the setup utility optionally checks `releases/latest/download/update-manifest.json` on launch (silent when offline; can be disabled anytime via **More → Auto-check updates on launch** or `./wwmi-dx12-setup auto-check off`).
 - **Where are runtime logs and caches stored?**
   - Inside `<ExternalFolder>/runtime/logs/` and `<ExternalFolder>/runtime/cache/`. Nothing is written inside `Client/Binaries/Win64/` during gameplay.
 
@@ -199,9 +207,9 @@ python3 scripts/bootstrap_deps.py
 #    - lib/wine-filename-utf8.so  (Linux Wine UTF-8 preload shim; built automatically on Linux hosts)
 python3 scripts/build.py
 
-# 3. Run unit tests (including host C++ Route 3 solver test) and assemble portable archives
+# 3. Run unit tests (including host C++ tests) and assemble portable archives + SHA256SUMS.txt + update-manifest.json
 python3 -m unittest discover -s tests -v
-python3 scripts/package_release.py                  # auto: win64+linux on Linux, win64 on Windows
+python3 scripts/package_release.py --version vX.Y.Z # auto: win64+linux on Linux, win64 on Windows
 python3 scripts/package_release.py --target win64   # or --target linux / --target all
 ```
 

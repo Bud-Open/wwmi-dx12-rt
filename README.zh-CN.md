@@ -16,21 +16,23 @@
 
 ## 核心特性
 
-- **原生 DX12 + 硬件光追 + 多帧生成全兼容**：开启游戏内光线追踪反射 / 全局光照与 DLSS 帧生成时，角色皮肤 Mod 同时正常参与混合光栅渲染与 DXR 光追反射，不降画质、不退回 DX11。
+- **原生 DX12 + 硬件光追 + 多帧生成全兼容**：开启游戏内光线追踪反射 / 全局光照与 DLSS 帧生成时，角色皮肤 Mod 同时正常参与混合光栅渲染与 DXR 光追反射，不降画质、不退回 DX11；异步 Mod 贴图上传隔离至游戏主渲染队列并按 Fence 门控发布，根治帧生成下偶发的黑发 / 黑脸问题。
 - **兼容现有 WWMI 社区 Mod 生态**：直接读取标准 `WWMI` 目录（`d3dx.ini`、`Core/WWMI/`、`Mods/RabbitFX/`、`Mods/*/` 及 `XXMI Launcher` / `IMM` 嵌套管理的皮肤包），无需转换 Mod 文件。
 - **原生贴图过滤（A23，默认开启）**：DX12 光栅和 DX12 光追模式均支持 3Dmigoto v1.3.3 的 `[Filter]` / `dHash` 匹配，以及 WWMI 1.2.2 Core 的 `Helpers.ini` 中的 `ps->srv_*` 查询。
 - **光追模式全功能实时控制**：
   - **`F10`**：游戏内在线热重载全部 Mod 与 `.ini` 配置（无需重启游戏）。
   - **`F6`**：实时开启 / 关闭 Mod 渲染（同时覆盖混合光栅与 DXR 光追反射，秒切对比原版）。
   - **`Home`**：呼出 ReShade 叠加面板，直接显示绿色的 `DX12 Ray Tracing + Hybrid Raster active` 光追状态与活跃 Mod 计数。
-- **「安装一次，原习惯无感直启」**：
-  - **Windows（库洛官方启动器 / Steam）**：运行一次原生 Win32 配置器完成挂载后，后续直接打开**官方启动器**或 **Steam** 点击「开始游戏」即可。
+- **「安装一次，原习惯直启，应用内无感升级」**：
+  - **Windows（库洛官方启动器 / Steam）**：运行一次零依赖中英双语深色曜金 Win32 图形安装器（自动适配系统语言，支持 `--lang zh|en`）完成挂载后，后续直接打开**官方启动器**或 **Steam** 点击「开始游戏」即可。
   - **Linux / SteamOS / Steam Deck（Proton）**：挂载后在 Steam 启动选项一次性填入 `WINEDLLOVERRIDES="dxgi=n,b" %command%`，后续直接从 Steam 启动。
-- **极低侵入与零运行时污染（2-File External `BasePath` Mount）**：
+  - **应用内无感升级与一键回滚（`v1.0.5+`）**：安装器启动时自动异步检查 `releases/latest/download/update-manifest.json`（离线完全静默，可在「更多操作 → 启动时自动检查更新」随时关闭）。点击一键升级即可自动下载、校验 SHA-256 并在独立 `versions/<版本>/` 槽位原地切换，完整保留 `WWMI/` 皮肤、缓存、自定义 `ReShade.ini` / `wwmi_dx12.ini`、第三方插件与 Linux `LD_PRELOAD` 路径，并随时支持一键回滚。
+- **游戏进程 100% 纯离线与极低侵入挂载（2-File External `BasePath` Mount）**：
+  - 已移除上游 ReShade 宿主联网更新检查并解除 `wininet.lib` 依赖，游戏进程内全部运行产物（`dxgi.dll`、`wwmi_dx12.addon64`、`zz_wwmi_rt_pack.addon64`）**100% 纯离线零联网**。
   - 安装时仅向游戏 `Client/Binaries/Win64/` 写入 **`2` 个引导文件**（`dxgi.dll` 与 2 行路径跳转 `ReShade.ini`），内置进程名白名单（仅对 `Client-Win64-Shipping.exe` 激活，不干扰启动器进程）。
   - 所有核心插件（`.addon64`）、光追着色器、`wwmi_dx12.ini`、缓存、持久开关（`runtime/d3dx_user.ini`）与轮转日志均**隔离在游戏目录外**，运行期对游戏目录 **0 字节写入**。
-  - **非破坏性账本卸载**：随时点击【一键卸载还原】（或执行 `./wwmi-dx12-setup uninstall`），仅暂存账本确认归属的 2 个文件，拒绝误覆写第三方 `dxgi.dll` / `ReShade.ini`。
-- **自包含全开源构建链**：基于 `CMake + Ninja` 支持 Windows 原生编译（已配置 GitHub Actions CI）与 Linux 交叉编译，移除闭源 Nektra 依赖（零 `NktHookLib64.lib` 链接），随包附 `BUILD-PROVENANCE.json` 与完整第三方许可。
+  - **非破坏性账本卸载**：随时点击【卸载】（或执行 `./wwmi-dx12-setup uninstall`），仅暂存账本确认归属的 2 个文件，拒绝误覆写第三方 `dxgi.dll` / `ReShade.ini`。
+- **自包含全开源构建链**：基于 `CMake + Ninja` 支持 Windows 原生编译（已配置 GitHub Actions CI）与 Linux 交叉编译，移除闭源 Nektra 依赖（零 `NktHookLib64.lib` 链接），随包附 `BUILD-PROVENANCE.json`、`SHA256SUMS.txt`、`update-manifest.json` 与完整第三方许可。
 
 ---
 
@@ -100,14 +102,15 @@
 ### 一、Windows 用户（官方启动器 / Steam 通用）
 
 1. 将 `WWMI-DX12-RT-win64.zip` 解压到**游戏目录之外**的任意固定文件夹（例如 `D:\Tools\WWMI-DX12-RT`，切勿解压进游戏 `Win64` 目录）。
-2. 双击运行 **`WWMI-DX12-RT-Setup.exe`**（单文件零依赖原生 Win32 图形配置器）：
+2. 双击运行 **`WWMI-DX12-RT-Setup.exe`**（单文件零依赖中英双语深色曜金 Win32 图形安装器）：
    - 自动探测库洛官方启动器与 Steam 跨盘库中的《鸣潮》目录（自定义路径点「浏览」选择即可）；
    - 自动关联现有 `%AppData%\XXMI Launcher\WWMI`（若无 XXMI，点 **【新建骨架】** 并放入 `WWMI-Package` 的 `Core/`）；
    - 点击 **【一键安装启用】**，提示成功后关闭即可。
 3. **开始游玩**：按日常习惯打开 **库洛官方启动器** 或 **Steam**，以 **DirectX 12 模式**点击「开始游戏」。
-4. **升级与彻底卸载**：
-   - **升级新版**：直接覆盖原外部目录（保留 `runtime\install-ledger.json`）后重跑【一键安装启用】，或先在旧目录点击 **【一键卸载还原】** 再迁移新目录。
-   - **彻底卸载**：随时点击 **【一键卸载还原】** 即可安全移除 `Win64` 下的 2 个引导文件恢复纯净状态；切换游戏安装目录前请先卸载旧挂载。
+4. **应用内升级、并排升级、回滚与彻底卸载**：
+   - **应用内一键升级（`v1.0.5+` 推荐）**：直接打开 `WWMI-DX12-RT-Setup.exe`，顶部/底部出现新版本横幅时点击 **【一键升级】**（或命令行执行 `WWMI-DX12-RT-Setup.exe --cli update`），即可在原目录内自动下载、SHA-256 校验并无感切换版本槽，无需重新解压或修改路径。
+   - **并排升级（支持从 `v1.0.2`–`v1.0.4` 老版迁移）**：将新版压缩包解压到新目录并运行新版安装器，会自动核验并迁移 `ReShade.ini`、`wwmi_dx12.ini`、缓存与第三方 `*.addon64`，同时完整保留旧目录。
+   - **一键回滚与彻底卸载**：随时可在 **「更多操作 → 回滚至旧版」**（或 `--cli rollback`）一键退回上一版本；点击 **【卸载】** 即可安全移除 `Win64` 下的 2 个引导文件恢复纯净状态（更换游戏安装目录前请先卸载旧挂载）。
 
 ### 二、Linux / SteamOS / Steam Deck 用户（Proton）
 
@@ -119,9 +122,12 @@
    # 可选：创建桌面应用菜单快捷方式
    ./wwmi-dx12-setup desktop-entry
 
-   # 或命令行模式：环境自检 / 安装 / 卸载
+   # 或命令行模式：自检 / 安装 / 查更新 / 原地无感升级 / 回滚 / 卸载
    ./wwmi-dx12-setup doctor
    ./wwmi-dx12-setup install --init-missing-wwmi
+   ./wwmi-dx12-setup check-update
+   ./wwmi-dx12-setup update        # 原地槽位升级，不改动 Steam LD_PRELOAD 路径
+   ./wwmi-dx12-setup rollback      # 一键回滚至上一版本
    ./wwmi-dx12-setup uninstall
    ```
 2. **首次配置 Steam 启动选项**（**Steam → Wuthering Waves → 属性 → 启动选项**）：
@@ -150,6 +156,8 @@
   - 同时兼容旧版 `WWMI 1.1.0` 与新版 `WWMI 1.2.2+` 核心包：DX12 原生贴图过滤无需 DX11 XXMI DLL `v1.3.3+`，仍可通过 **`X`** 键正常关闭真实 Mod 提示框。
 - **部分老旧 Hash Mod 在 4K UHD（`-krqlv=uhd`）下贴图错位**
   - 运行时 Route 3 会自动学习并缓存；若需批量转为跨画质、跨补丁的 Hash-Free 格式，可使用 [`tools/README.md`](./tools/README.md) 中的离线迁移与种子管理工具。
+- **WWMI-DX12-RT 会联网吗？**
+  - 游戏进程内的全部运行文件（`dxgi.dll`、`wwmi_dx12.addon64`、`zz_wwmi_rt_pack.addon64`）**100% 纯离线零联网**；仅安装配置器在启动时可选异步检查 `releases/latest/download/update-manifest.json`（离线完全静默，可随时在「更多操作 → 启动时自动检查更新」或执行 `./wwmi-dx12-setup auto-check off` 关闭）。
 - **日志与缓存在哪里？**
   - 均位于 `<外部目录>/runtime/logs/` 与 `<外部目录>/runtime/cache/`，游戏 `Client/Binaries/Win64/` 运行期零写入。
 
@@ -197,9 +205,9 @@ python3 scripts/bootstrap_deps.py
 #    - lib/wine-filename-utf8.so  (Linux Wine UTF-8 路径垫片，Linux 主机自动构建)
 python3 scripts/build.py
 
-# 3. 运行单元测试套件（含 C++ Route 3 求解器单测）并组装便携发行包
+# 3. 运行单元测试套件（含宿主 C++ 单测）并组装便携发行包、SHA256SUMS.txt 与 update-manifest.json
 python3 -m unittest discover -s tests -v
-python3 scripts/package_release.py                  # 默认：Linux 产出 win64+linux，Windows 产出 win64
+python3 scripts/package_release.py --version vX.Y.Z # 默认：Linux 产出 win64+linux，Windows 产出 win64
 python3 scripts/package_release.py --target win64   # 或 --target linux / --target all
 ```
 
