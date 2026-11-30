@@ -192,6 +192,8 @@ uint64_t PsoUidVariant(device* dev, uint64_t pso, uint32_t target)
     if (s->ucz.compare_exchange_strong(z, target, std::memory_order_acq_rel)) {
         s->uc.store(1, std::memory_order_release);
         RfxUidQueue(dev, pso, target, UidHide::Cuts(target));
+        const uint64_t v = s->uc.load(std::memory_order_acquire);
+        return v > 1 ? v : 0;
     }
     return 0;
 }

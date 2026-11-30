@@ -23,6 +23,7 @@
 #include "../../src/fnv.h"
 #include "../config.h"
 #include "pso_blend.h"
+#include "uid_hide_policy.hpp"
 #include "../rt/rt_vs_proof.hpp"
 #include "rfx_dxil.h"
 #include "../hooks/pipeline_hooks.h" // PsoSetDecensorVariant
@@ -536,8 +537,8 @@ static std::deque<RfxpJob>          g_rfxp_queue;   // under g_rfxp_variant_mtx
 static std::unordered_set<uint64_t> g_rfxp_pending; // keys queued or in flight -- under g_rfxp_variant_mtx
 // UID-cut jobs: (source PSO, target) queued or in flight, and every variant made, until the source is destroyed.
 // Under g_rfxp_variant_mtx.
-static std::set<std::pair<uint64_t, uint32_t>>                 g_uid_pending;
-static std::unordered_multimap<uint64_t, ID3D12PipelineState*> g_uid_variants;
+static std::set<std::pair<uint64_t, uint32_t>>                                         g_uid_pending;
+static std::unordered_map<uint64_t, std::unordered_map<uint32_t, ID3D12PipelineState*>> g_uid_variants;
 static std::condition_variable      g_rfxp_cv;
 static std::atomic<bool>            g_rfxp_stop{ false };
 struct RfxpThread {
@@ -651,10 +652,18 @@ static void RfxPatchBuild(RfxpJob& job)
                     orphan = true;
                 else {
                     if (v) {
-                        g_uid_variants.emplace(src_pso0, v);
-                        ++g_rfxp_variants;
+                        auto& slot = g_uid_variants[src_pso0][job.target];
+                        if (slot && slot != v) {
+                            orphan = true;
+                            PsoSetUidVariant(src_pso0, job.target, reinterpret_cast<uint64_t>(slot));
+                        } else {
+                            slot = v;
+                            ++g_rfxp_variants;
+                            PsoSetUidVariant(src_pso0, job.target, reinterpret_cast<uint64_t>(v));
+                        }
+                    } else {
+                        PsoSetUidVariant(src_pso0, job.target, 0);
                     }
-                    PsoSetUidVariant(src_pso0, job.target, reinterpret_cast<uint64_t>(v));
                 }
             } else if (!g_rfxp_pending.erase(key))
                 orphan = true;
@@ -721,11 +730,22 @@ static void RfxPatchBuild(RfxpJob& job)
                 patched->has_glow = r.has_glow;
             } else if (!r.why.empty())
                 why = r.why;
-            if (cut)
-                logger::write("UIDCUT ps=%016llx (%zu bytes) for %ux%u: %s in %llu ms -- %s", (unsigned long long)ps_hash, (size_t)src_ps.code_size,
-                    job.target >> 16, job.target & 0xFFFFu, ok ? "PATCHED" : "NOT patched", (unsigned long long)(GetTickCount64() - t0),
+            if (cut) {
+                std::string mode_tag;
+                const bool  has_uid = wwmi::uid_hide_policy::UidTargetHideUid(job.target);
+                const bool  keep_m = wwmi::uid_hide_policy::UidTargetKeepMenus(job.target);
+                const bool  has_coords = wwmi::uid_hide_policy::UidTargetHideCoords(job.target);
+                if (has_uid) mode_tag += keep_m ? "uid:overlay-only" : "uid:all";
+                if (has_coords) {
+                    if (!mode_tag.empty()) mode_tag += ",";
+                    mode_tag += "coords";
+                }
+                logger::write("UIDCUT ps=%016llx (%zu bytes) for %ux%u [%s]: %s in %llu ms -- %s", (unsigned long long)ps_hash, (size_t)src_ps.code_size,
+                    wwmi::uid_hide_policy::UidTargetWidth(job.target), wwmi::uid_hide_policy::UidTargetHeight(job.target),
+                    mode_tag.c_str(),
+                    ok ? "PATCHED" : "NOT patched", (unsigned long long)(GetTickCount64() - t0),
                     ok ? r.why.c_str() : why.c_str());
-            else if (!inject) {
+            } else if (!inject) {
                 if (ok)
                     logger::write("RFXDECENSOR ps=%016llx (%zu bytes): PATCHED in %llu ms -- %s", (unsigned long long)ps_hash, (size_t)src_ps.code_size,
                         (unsigned long long)(GetTickCount64() - t0), r.why.c_str());
@@ -889,6 +909,15 @@ void RfxDecensorQueue(reshade::api::device* dev, uint64_t src_pso0)
 void RfxUidQueue(reshade::api::device* dev, uint64_t src_pso0, uint32_t target, std::vector<RfxDxilCut> cuts)
 {
     if (!dev || !src_pso0 || cuts.empty()) return;
+    {
+        std::lock_guard l(g_rfxp_variant_mtx);
+        if (auto sit = g_uid_variants.find(src_pso0); sit != g_uid_variants.end()) {
+            if (auto tit = sit->second.find(target); tit != sit->second.end() && tit->second) {
+                PsoSetUidVariant(src_pso0, target, reinterpret_cast<uint64_t>(tit->second));
+                return;
+            }
+        }
+    }
     RfxpJob job{ dev, src_pso0, src_pso0 | (3ull << 60), false, {}, false, std::move(cuts), target };
     {
         std::lock_guard l(g_pso_clone_mtx);
@@ -903,6 +932,12 @@ void RfxUidQueue(reshade::api::device* dev, uint64_t src_pso0, uint32_t target, 
     {
         std::lock_guard l(g_rfxp_variant_mtx);
         if (g_rfxp_stop.load(std::memory_order_acquire)) return;
+        if (auto sit = g_uid_variants.find(src_pso0); sit != g_uid_variants.end()) {
+            if (auto tit = sit->second.find(target); tit != sit->second.end() && tit->second) {
+                PsoSetUidVariant(src_pso0, target, reinterpret_cast<uint64_t>(tit->second));
+                return;
+            }
+        }
         if (!g_uid_pending.insert({ src_pso0, target }).second) return;
         g_rfxp_queue.push_back(std::move(job));
     }
@@ -1194,9 +1229,11 @@ void PsoCloneForget(reshade::api::device* dev, uint64_t pso_handle)
             else
                 ++it;
         for (auto it = g_uid_pending.lower_bound({ pso_handle, 0 }); it != g_uid_pending.end() && it->first == pso_handle;) it = g_uid_pending.erase(it);
-        const auto made = g_uid_variants.equal_range(pso_handle);
-        for (auto it = made.first; it != made.second; ++it) dead.push_back(it->second);
-        g_uid_variants.erase(made.first, made.second);
+        if (auto uit = g_uid_variants.find(pso_handle); uit != g_uid_variants.end()) {
+            for (const auto& kv : uit->second)
+                if (kv.second) dead.push_back(kv.second);
+            g_uid_variants.erase(uit);
+        }
     }
     for (ID3D12PipelineState* v : dead) {
         if (dev)

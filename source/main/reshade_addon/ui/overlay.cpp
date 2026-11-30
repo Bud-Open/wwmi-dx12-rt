@@ -525,8 +525,26 @@ void DrawOverlay(effect_runtime*)
     }
     if (NCheckbox("A4", "Decensor", &g_decensor) && !g_addon_ini_path.empty())
         WritePrivateProfileStringW(L"wwmi-dx12", L"decensor", g_decensor ? L"1" : L"0", g_addon_ini_path.c_str());
-    if (NCheckbox("A5", "Hide UID (your player number: bottom right, Esc menu, Friends list)", &g_hide_uid) && !g_addon_ini_path.empty())
+    if (NCheckbox("A5", "Hide UID (bottom-right overlay; optionally Esc menu & Friends list)", &g_hide_uid) && !g_addon_ini_path.empty())
         WritePrivateProfileStringW(L"wwmi-dx12", L"hide_uid", g_hide_uid ? L"1" : L"0", g_addon_ini_path.c_str());
+    if (g_hide_uid) {
+        ImGui::Indent();
+        bool keep_menus = g_hide_uid_keep_menus.load(std::memory_order_relaxed);
+        if (NCheckbox("A5b", "Keep UID visible in Esc menu & Friends list (bottom-right overlay only)", &keep_menus)) {
+            g_hide_uid_keep_menus.store(keep_menus, std::memory_order_release);
+            if (!g_addon_ini_path.empty())
+                WritePrivateProfileStringW(L"wwmi-dx12", L"hide_uid_keep_menus", keep_menus ? L"1" : L"0", g_addon_ini_path.c_str());
+        }
+        ImGui::Unindent();
+    }
+    {
+        bool hide_coords = g_hide_coords.load(std::memory_order_relaxed);
+        if (NCheckbox("A5c", "Hide bottom-left coordinates (position / timestamp readout)", &hide_coords)) {
+            g_hide_coords.store(hide_coords, std::memory_order_release);
+            if (!g_addon_ini_path.empty())
+                WritePrivateProfileStringW(L"wwmi-dx12", L"hide_coords", hide_coords ? L"1" : L"0", g_addon_ini_path.c_str());
+        }
+    }
 #ifdef WWMI_DEBUG
     if (NCheckbox("A8", "Hide mod outlines", &g_hide_outline) && !g_addon_ini_path.empty())
         WritePrivateProfileStringW(L"wwmi-dx12", L"hide_outline", g_hide_outline ? L"1" : L"0", g_addon_ini_path.c_str());

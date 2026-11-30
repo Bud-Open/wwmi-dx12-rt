@@ -155,6 +155,11 @@ void on_present_body(command_queue* queue, swapchain* sc)
         s_f6 = f6;
     }
     VerboseTick();
+    if (wwmi::uid_hide_policy::ShouldNoteUidBackBuffer(
+            g_hide_uid || g_hide_coords.load(std::memory_order_relaxed),
+            g_addon_disabled.load(std::memory_order_relaxed), RtPackFrameActive(),
+            g_faulted.load(std::memory_order_relaxed)))
+        g_uid_hide.NoteBackBuffer(sc);
     if (g_addon_disabled) {
         if (RtPackFrameActive()) {
             // The opt-in input clock is a true Present, not the FG
@@ -179,7 +184,6 @@ void on_present_body(command_queue* queue, swapchain* sc)
         s_np7 = np7;
     }
 #endif
-    if (g_hide_uid) g_uid_hide.NoteBackBuffer(sc);
     RemovalPin::Check(g_d3d12_device, "Present");
 
     PresentQueueDiag(queue);

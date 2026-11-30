@@ -10,6 +10,8 @@
 #include "pipeline_hooks.h" // the PSO -> shader-hash table on_bind_pipeline stamps from
 #include "../hud/uid_hide.h"
 
+extern bool WwmiRtPackActive() noexcept;
+
 void on_bind_pipeline(command_list* cmd_list, pipeline_stage type, pipeline pipeline)
 {
     PROF(PROF_BindPipeline);
@@ -23,9 +25,18 @@ void on_bind_pipeline(command_list* cmd_list, pipeline_stage type, pipeline pipe
         auto& st = CmdGfx(cmd_list);
         st.gfx_pso = pipeline.handle;
         st.gfx_set = 0;
-        if (ps && !g_addon_disabled) {
-            uint64_t v = g_hide_uid ? PsoUidVariant(cmd_list->get_device(), pipeline.handle, g_uid_hide.Target()) : 0;
-            if (!v && g_decensor) v = PsoDecensorVariant(cmd_list->get_device(), pipeline.handle);
+        const bool addon_dis = g_addon_disabled.load(std::memory_order_relaxed);
+        const bool hide_coords = g_hide_coords.load(std::memory_order_relaxed);
+        const bool any_hud_cut = g_hide_uid || hide_coords;
+        const bool allow_uid = any_hud_cut && wwmi::uid_hide_policy::ShouldApplyUidHide(
+            true, addon_dis, WwmiRtPackActive(), g_faulted.load(std::memory_order_relaxed));
+        const bool allow_decensor = g_decensor && !addon_dis;
+        if (ps && (allow_uid || allow_decensor)) {
+            uint64_t v = allow_uid
+                ? PsoUidVariant(cmd_list->get_device(), pipeline.handle,
+                      g_uid_hide.Target(g_hide_uid, g_hide_uid_keep_menus.load(std::memory_order_acquire), hide_coords))
+                : 0;
+            if (!v && allow_decensor) v = PsoDecensorVariant(cmd_list->get_device(), pipeline.handle);
             if (v) {
                 reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native())->SetPipelineState(reinterpret_cast<ID3D12PipelineState*>(v));
                 st.gfx_set = v;

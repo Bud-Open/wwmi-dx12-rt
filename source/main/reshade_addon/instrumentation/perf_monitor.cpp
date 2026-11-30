@@ -445,7 +445,9 @@ void PerfMonitor::WriteReport(FILE* f, double seconds) const
     std::fprintf(f, "  Active mods: %d\n", mods);
     std::fprintf(f, "  A2 Debug log: %s\n", OnOff(r.debug_was));
     std::fprintf(f, "  A4 Decensor: %s\n", OnOff(g_decensor));
-    std::fprintf(f, "  A5 Hide UID: %s\n", OnOff(g_hide_uid));
+    std::fprintf(f, "  A5 Hide UID: %s\n",
+        g_hide_uid ? (g_hide_uid_keep_menus.load(std::memory_order_relaxed) ? "ON (overlay only)" : "ON") : "OFF");
+    std::fprintf(f, "  A5c Hide bottom-left coordinates: %s\n", OnOff(g_hide_coords.load(std::memory_order_relaxed)));
     std::fprintf(f, "  A12 Mod textures in the background: %s\n", OnOff(g_tex_deferred));
     std::fprintf(f, "  A13 Look-alike texture matches: %s\n", OnOff(g_texlod_resemblance));
     std::fprintf(f, "  A14 Texture match cache: %s\n", OnOff(g_texlod_cache));

@@ -872,6 +872,8 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE ww
     g_addon_ini_path = ini_path;
     g_decensor = GetPrivateProfileIntW(L"wwmi-dx12", L"decensor", 0, ini_path.c_str()) != 0;
     g_hide_uid = GetPrivateProfileIntW(L"wwmi-dx12", L"hide_uid", 0, ini_path.c_str()) != 0;
+    g_hide_uid_keep_menus.store(GetPrivateProfileIntW(L"wwmi-dx12", L"hide_uid_keep_menus", 0, ini_path.c_str()) != 0, std::memory_order_release);
+    g_hide_coords.store(GetPrivateProfileIntW(L"wwmi-dx12", L"hide_coords", 0, ini_path.c_str()) != 0, std::memory_order_release);
 #ifdef WWMI_DEBUG
     g_hide_outline = GetPrivateProfileIntW(L"wwmi-dx12", L"hide_outline", 0, ini_path.c_str()) != 0;
 #endif
@@ -894,8 +896,10 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE ww
     g_tex_watch_ms = GetPrivateProfileIntW(L"wwmi-dx12", L"tex_watch_ms", 2000, ini_path.c_str());
     g_tex_vram_cap_mb = GetPrivateProfileIntW(L"wwmi-dx12", L"tex_vram_cap_mb", 0, ini_path.c_str());
 #endif
-    ::logger::write("Config: decensor=%d hide_uid=%d lod_resemblance=%d lod_cache=%d buffers_in_vram=%d tex_mod_budget=%s tex_distance=%d tex_struct_fallback=%d texture_filters=%d",
-        (int)g_decensor, (int)g_hide_uid, (int)g_texlod_resemblance.load(std::memory_order_relaxed),
+    ::logger::write("Config: decensor=%d hide_uid=%d hide_uid_keep_menus=%d hide_coords=%d lod_resemblance=%d lod_cache=%d buffers_in_vram=%d tex_mod_budget=%s tex_distance=%d tex_struct_fallback=%d texture_filters=%d",
+        (int)g_decensor, (int)g_hide_uid, (int)g_hide_uid_keep_menus.load(std::memory_order_relaxed),
+        (int)g_hide_coords.load(std::memory_order_relaxed),
+        (int)g_texlod_resemblance.load(std::memory_order_relaxed),
         (int)g_texlod_cache.load(std::memory_order_relaxed), (int)MigotoPort::g_buffers_in_vram,
         TexBudgetName(g_tex_mod_budget), (int)g_tex_distance, (int)g_tex_struct_fallback, (int)g_tex_dhash_filters);
     g_tex_defer.Start();
