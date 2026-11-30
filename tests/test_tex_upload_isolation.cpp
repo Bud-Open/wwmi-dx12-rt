@@ -75,6 +75,31 @@ void TestEngineFrameQueueGate()
     EXPECT(ShouldDrainDetachedOnEngineFrame(true, false, 0, kGameQueue));
 }
 
+void TestGameExecuteDirectDrainGate()
+{
+    constexpr uint64_t kGameQueue = 0x6F462810ull;
+    constexpr uint64_t kPresentQueue = 0x72477630ull;
+    constexpr uint32_t kRhiTid = 1440u;
+    constexpr uint32_t kPresentTid = 1444u;
+
+    // Resonator menu / UI / 250ms fallback: queued detached textures drain directly on GameQueue + RHIThread
+    EXPECT(ShouldDrainDetachedOnGameExecute(true, true, kGameQueue, kGameQueue, kRhiTid, kRhiTid));
+
+    // Steady state (nothing queued) -> skip immediately
+    EXPECT(!ShouldDrainDetachedOnGameExecute(false, true, kGameQueue, kGameQueue, kRhiTid, kRhiTid));
+
+    // Non-DIRECT queue (e.g. Copy / Compute) -> never drain
+    EXPECT(!ShouldDrainDetachedOnGameExecute(true, false, kGameQueue, kGameQueue, kRhiTid, kRhiTid));
+
+    // PresentQueue or unknown game queue -> never drain
+    EXPECT(!ShouldDrainDetachedOnGameExecute(true, true, kGameQueue, kPresentQueue, kRhiTid, kRhiTid));
+    EXPECT(!ShouldDrainDetachedOnGameExecute(true, true, 0, kGameQueue, kRhiTid, kRhiTid));
+
+    // Wrong thread or unknown submit thread -> never drain
+    EXPECT(!ShouldDrainDetachedOnGameExecute(true, true, kGameQueue, kGameQueue, kRhiTid, kPresentTid));
+    EXPECT(!ShouldDrainDetachedOnGameExecute(true, true, kGameQueue, kGameQueue, 0, kRhiTid));
+}
+
 void TestTicketLifecycleAndPublishGate()
 {
     DetachedTicketTable table;
@@ -149,6 +174,7 @@ int main()
     TestLaneClassification();
     TestRingAndListDrainIsolation();
     TestEngineFrameQueueGate();
+    TestGameExecuteDirectDrainGate();
     TestTicketLifecycleAndPublishGate();
     std::printf("OK: test_tex_upload_isolation\n");
     return 0;

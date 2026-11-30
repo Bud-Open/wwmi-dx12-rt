@@ -716,6 +716,7 @@ std::vector<DetachedInFlightBatch>& DetachedInFlightBatches()
     return *v;
 }
 thread_local bool    t_detached_world_upload = false;
+std::atomic<size_t>  g_detached_queued_count{ 0 };
 std::atomic<size_t>  g_detached_unready_count{ 0 };
 std::atomic<size_t>  g_detached_ticket_count{ 0 };
 std::atomic<size_t>  g_detached_recorded_count{ 0 };
@@ -724,6 +725,14 @@ void SyncDetachedTicketAtomicsLocked()
 {
     g_detached_unready_count.store(DetachedTickets().UnreadyCount(), std::memory_order_release);
     g_detached_ticket_count.store(DetachedTickets().Size(), std::memory_order_release);
+}
+void SyncDetachedQueuedCountLocked()
+{
+    size_t n = 0;
+    for (const PendingUpload& u : Uploads()) {
+        if (u.lane == wwmi::tex_upload_policy::UploadLane::DetachedWorldTexture) ++n;
+    }
+    g_detached_queued_count.store(n, std::memory_order_release);
 }
 struct RetiredBuf {
     ID3D12Resource* res;
@@ -1318,6 +1327,9 @@ bool QueueTextureUploadChecked(ID3D11Resource* dst, const D3D11_SUBRESOURCE_DATA
         SyncDetachedTicketAtomicsLocked();
     }
     Uploads().push_back(std::move(u));
+    if (lane == wwmi::tex_upload_policy::UploadLane::DetachedWorldTexture) {
+        SyncDetachedQueuedCountLocked();
+    }
     return true;
 }
 
@@ -1370,6 +1382,7 @@ void FlushPendingUploads(ID3D12GraphicsCommandList* cl, bool allow_detached_worl
                 keep_uploads.push_back(std::move(u));
         }
         uploads.swap(keep_uploads);
+        if (allow_detached_world) SyncDetachedQueuedCountLocked();
         if (todo.empty()) return;
         for (const PendingUpload& u : todo)
             if (WrapResource* wr = AsWrapResource(u.dst)) wr->flushed = { u.seq, cl, recording };
@@ -1459,6 +1472,77 @@ void FlushPendingUploads(ID3D12GraphicsCommandList* cl, bool allow_detached_worl
     }
     logger::trace("PORT: flushed %zu queued upload(s) onto the command list (allow_detached=%d)",
         todo.size(), (int)allow_detached_world);
+}
+
+bool HasQueuedDetachedUploads() noexcept
+{
+    return g_detached_queued_count.load(std::memory_order_acquire) != 0;
+}
+
+bool FlushDetachedUploadsOnly(ID3D12GraphicsCommandList* cl)
+{
+    if (!cl || !HasQueuedDetachedUploads()) return false;
+    PROF(PL_UploadFlush);
+    const uint64_t             recording = ListRecording(cl);
+    std::vector<PendingUpload> todo;
+    {
+        std::lock_guard<std::mutex> l(Mtx());
+        if (Uploads().empty() || RtPortMaskedTrialActive(cl)) return false;
+        auto&                      uploads = Uploads();
+        std::vector<PendingUpload> keep_uploads;
+        keep_uploads.reserve(uploads.size());
+        for (PendingUpload& u : uploads) {
+            if (u.lane == wwmi::tex_upload_policy::UploadLane::DetachedWorldTexture)
+                todo.push_back(std::move(u));
+            else
+                keep_uploads.push_back(std::move(u));
+        }
+        uploads.swap(keep_uploads);
+        SyncDetachedQueuedCountLocked();
+        if (todo.empty()) return false;
+        for (const PendingUpload& u : todo)
+            if (WrapResource* wr = AsWrapResource(u.dst)) wr->flushed = { u.seq, cl, recording };
+    }
+
+    std::vector<DetachedRecordedItem> recorded_detached;
+    recorded_detached.reserve(todo.size());
+    for (PendingUpload& u : todo) {
+        WrapResource* wr = AsWrapResource(u.dst);
+        if (wr && wr->dx12 && u.is_texture) {
+            Transition(cl, wr, D3D12_RESOURCE_STATE_COPY_DEST);
+            for (UINT i = 0; i < u.subresources; ++i) {
+                D3D12_TEXTURE_COPY_LOCATION src{};
+                src.pResource = u.staging;
+                src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                src.PlacedFootprint = u.layouts[i];
+                D3D12_TEXTURE_COPY_LOCATION dst{};
+                dst.pResource = wr->dx12;
+                dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                dst.SubresourceIndex = i;
+                cl->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            }
+            ProfGpuWork(PGW_UploadTex, u.bytes);
+            RemovalPin::Ours(cl, "port-upload-tex");
+            TexTiming::NoteFlushed(wr->dx12, u.bytes);
+            Transition(cl, wr, D3D12_RESOURCE_STATE_COMMON);
+        }
+        recorded_detached.push_back({ u.dst, u.staging });
+        u.dst = nullptr;
+        u.staging = nullptr;
+    }
+
+    if (!recorded_detached.empty()) {
+        std::lock_guard<std::mutex> l(Mtx());
+        auto&                       slot = RecordedDetached()[cl];
+        for (const DetachedRecordedItem& item : recorded_detached) {
+            DetachedTickets().MarkInFlight(item.dst);
+            slot.push_back(item);
+        }
+        g_detached_recorded_count.fetch_add(recorded_detached.size(), std::memory_order_release);
+        SyncDetachedTicketAtomicsLocked();
+    }
+    logger::trace("PORT: flushed %zu detached mod texture upload(s) directly onto GameQueue", todo.size());
+    return true;
 }
 
 void CommitDetachedUploadsOnFence(ID3D12GraphicsCommandList* cl, ID3D12Fence* fence, uint64_t fence_value)
@@ -1598,6 +1682,7 @@ void CancelPendingUploadFor(ID3D11Resource* res)
             }
         }
         uploads.swap(keep);
+        SyncDetachedQueuedCountLocked();
     }
     for (ID3D12Resource* s : staging_releases) s->Release();
     for (ID3D11Resource* d : dst_releases) d->Release();
@@ -2878,6 +2963,7 @@ void UploadDeviceShutdown()
         RecordedDetached().clear();
         inflight.swap(DetachedInFlightBatches());
         DetachedTickets().Clear();
+        g_detached_queued_count.store(0, std::memory_order_release);
         g_detached_recorded_count.store(0, std::memory_order_release);
         g_detached_inflight_batches.store(0, std::memory_order_release);
         SyncDetachedTicketAtomicsLocked();

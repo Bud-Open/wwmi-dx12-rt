@@ -70,6 +70,21 @@ constexpr bool ShouldDrainDetachedOnEngineFrame(bool bind_back_buffer, bool fram
     return game_submit_queue == 0 || game_submit_queue == submit_queue;
 }
 
+// Direct GameQueue drain during ExecuteCommandLists: prevents detached texture
+// starvation whenever Present runs on a separate queue (e.g. Streamline/DLSS-G
+// menus where FG pauses so FrameEndStep is disarmed, or 250ms Present fallback)
+// while never touching PresentQueue or acquiring cross-queue waits.
+constexpr bool ShouldDrainDetachedOnGameExecute(bool has_queued_detached, bool is_direct_queue,
+    uint64_t game_submit_queue, uint64_t exec_queue,
+    uint32_t game_submit_tid, uint32_t exec_tid) noexcept
+{
+    if (!has_queued_detached || !is_direct_queue)
+        return false;
+    if (game_submit_queue == 0 || exec_queue != game_submit_queue)
+        return false;
+    return game_submit_tid != 0 && exec_tid == game_submit_tid;
+}
+
 class DetachedTicketTable {
 public:
     void MarkQueued(const void* res)

@@ -127,6 +127,151 @@ static PresentPass g_present_pass;
 static PresentPass g_frame_end_pass; // the step's list when it runs at the game's frame end, on the game's thread
 static std::mutex  g_engine_frame_mtx;
 
+namespace {
+// Dedicated non-blocking GameQueue-only uploader for detached mod textures.
+// Never acquires EngineLock or EngineFrameMutex, never issues cross-queue GPU Wait, and
+// never touches PresentQueue or inline ring uploads. Runs directly on the game's
+// RHIThread during ExecuteCommandLists whenever a detached upload is queued so
+// menus/UI screens where DLSS-G pauses FrameEndStep never starve texture uploads.
+struct DetachedUploadPass {
+    static const UINT                                 kRing = 4;
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator>    alloc[kRing];
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cl;
+    Microsoft::WRL::ComPtr<ID3D12Fence>               fence;
+    uint64_t                                          counter = 0;
+    uint64_t                                          last_submitted = 0;
+    uint64_t                                          slot_fence[kRing] = {};
+    UINT                                              slot = 0;
+    bool                                              ready = false;
+    bool                                              shutdown = false;
+
+    ID3D12Fence* Fence() const { return fence.Get(); }
+    uint64_t     LastSubmittedValue() const { return last_submitted; }
+
+    bool Init(ID3D12Device* dev)
+    {
+        if (shutdown) return false;
+        if (ready) return true;
+        if (!dev) return false;
+        for (UINT i = 0; i < kRing; ++i)
+            if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc[i]))))
+                return false;
+        wwmi::binding_client::OwnerRetiringBeforeReplacement(cl.Get(), 205);
+        const HRESULT create_hr = dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc[0].Get(), nullptr,
+            IID_PPV_ARGS(&cl));
+        wwmi::binding_client::ListCreatedAfter(cl.Get(), static_cast<int32_t>(create_hr), 201);
+        if (FAILED(create_hr)) return false;
+        cl->SetName(L"wwmi DetachedTexUpload");
+        wwmi::binding_client::CloseCommandList(cl.Get(), 202);
+        if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return false;
+        ready = true;
+        return true;
+    }
+
+    ID3D12GraphicsCommandList* TryBegin()
+    {
+        if (shutdown || !ready) return nullptr;
+        slot = (UINT)(counter % kRing);
+        const UINT64 required = slot_fence[slot];
+        const UINT64 completed = fence->GetCompletedValue();
+        if (completed == UINT64_MAX || completed < required) return nullptr;
+        if (FAILED(alloc[slot]->Reset())) return nullptr;
+        if (FAILED(wwmi::binding_client::ResetCommandList(cl.Get(), alloc[slot].Get(),
+                static_cast<ID3D12PipelineState*>(nullptr), 203)))
+            return nullptr;
+        RemovalPin::OnReset(cl.Get());
+        return cl.Get();
+    }
+
+    void DiscardOpen()
+    {
+        if (cl) wwmi::binding_client::CloseCommandList(cl.Get(), 204);
+    }
+
+    HRESULT Submit(ID3D12CommandQueue* game_queue)
+    {
+        last_submitted = 0;
+        if (shutdown || !ready || !game_queue) return E_POINTER;
+        const HRESULT hr = wwmi::binding_client::CloseCommandList(cl.Get(), 204);
+        if (FAILED(hr)) return hr;
+        if (game_queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return E_INVALIDARG;
+        ID3D12CommandList* lists[] = { cl.Get() };
+        RemovalPin::OnExecute(g_d3d12_device, cl.Get(), (int)D3D12_COMMAND_LIST_TYPE_DIRECT,
+            (int)game_queue->GetDesc().Type, "detached-upload submit");
+        game_queue->ExecuteCommandLists(1, lists);
+        const uint64_t next_val = counter + 1;
+        const HRESULT  sig_hr = game_queue->Signal(fence.Get(), next_val);
+        if (FAILED(sig_hr)) {
+            logger::write("DETACHED-UPLOAD: Signal FAILED hr=%08lX queue=%p val=%llu",
+                (unsigned long)sig_hr, (void*)game_queue, (unsigned long long)next_val);
+            return sig_hr;
+        }
+        counter = next_val;
+        slot_fence[slot] = next_val;
+        last_submitted = next_val;
+        return S_OK;
+    }
+
+    void Shutdown()
+    {
+        shutdown = true;
+        ready = false;
+        wwmi::binding_client::OwnerRetiringBeforeReplacement(cl.Get(), 205);
+        cl.Reset();
+        for (UINT i = 0; i < kRing; ++i) alloc[i].Reset();
+        fence.Reset();
+    }
+};
+
+static DetachedUploadPass g_detached_upload_pass;
+static std::mutex         g_detached_upload_pass_mtx;
+
+static void DrainDetachedUploadsOnGameQueueBody(command_queue* queue)
+{
+    if (!MigotoPort::HasQueuedDetachedUploads()) return;
+    if (!queue || !g_d3d12_device || g_faulted.load(std::memory_order_relaxed)) return;
+    auto* const q12 = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
+    if (!q12) return;
+    const bool is_direct = (q12->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT);
+    if (!wwmi::tex_upload_policy::ShouldDrainDetachedOnGameExecute(
+            true, is_direct,
+            g_game_submit_queue.load(std::memory_order_relaxed),
+            reinterpret_cast<uint64_t>(q12),
+            g_game_submit_tid.load(std::memory_order_relaxed),
+            GetCurrentThreadId()))
+        return;
+
+    std::unique_lock<std::mutex> lk(g_detached_upload_pass_mtx, std::try_to_lock);
+    if (!lk.owns_lock()) return;
+    if (!MigotoPort::HasQueuedDetachedUploads()) return;
+    if (!g_detached_upload_pass.Init(g_d3d12_device)) return;
+    ID3D12GraphicsCommandList* const cl = g_detached_upload_pass.TryBegin();
+    if (!cl) return;
+    if (!MigotoPort::FlushDetachedUploadsOnly(cl)) {
+        g_detached_upload_pass.DiscardOpen();
+        return;
+    }
+    const HRESULT hr = g_detached_upload_pass.Submit(q12);
+    if (SUCCEEDED(hr) && g_detached_upload_pass.Fence() && g_detached_upload_pass.LastSubmittedValue() > 0)
+        MigotoPort::CommitDetachedUploadsOnFence(cl, g_detached_upload_pass.Fence(), g_detached_upload_pass.LastSubmittedValue());
+    else
+        MigotoPort::AbortRecordedDetachedUploads(cl);
+}
+} // namespace
+
+void DrainDetachedUploadsOnGameQueue(command_queue* queue)
+{
+    WWMI_GUARD_BEGIN("detached upload drain")
+    DrainDetachedUploadsOnGameQueueBody(queue);
+    WWMI_GUARD_END_VOID()
+}
+
+void ShutdownDetachedUploadPass()
+{
+    std::lock_guard<std::mutex> lk(g_detached_upload_pass_mtx);
+    g_detached_upload_pass.Shutdown();
+}
+
 std::mutex& EngineFrameMutex()
 {
     return g_engine_frame_mtx;

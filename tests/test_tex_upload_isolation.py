@@ -66,6 +66,28 @@ class TexUploadIsolationTests(unittest.TestCase):
         self.assertIn("CommitDetachedUploadsOnFence(", text)
         self.assertIn("AbortRecordedDetachedUploads(", text)
 
+        # Direct GameQueue detached drain must be non-blocking, lock-isolated, and wired on ExecuteCommandLists.
+        self.assertIn("ShouldDrainDetachedOnGameExecute(", text)
+        self.assertIn("FlushDetachedUploadsOnly(", text)
+        m_drain = re.search(r"static void DrainDetachedUploadsOnGameQueueBody\([^)]*\)\s*\{(.*?)\n\}", text, re.S)
+        self.assertIsNotNone(m_drain)
+        drain_body = m_drain.group(1)
+        self.assertNotIn("g_engine_frame_mtx", drain_body)
+        self.assertNotIn("EngineLock", drain_body)
+        self.assertNotIn("PortApi::", drain_body)
+        self.assertNotIn("WaitForFence", drain_body)
+        self.assertIn("try_to_lock", drain_body)
+        self.assertIn("CommitDetachedUploadsOnFence(", drain_body)
+        self.assertIn("AbortRecordedDetachedUploads(", drain_body)
+
+        addon = (ROOT / "source/main/reshade_addon/wwmi_addon.cpp").read_text(encoding="utf-8")
+        self.assertIn("MigotoPort::HasQueuedDetachedUploads()", addon)
+        self.assertIn("DrainDetachedUploadsOnGameQueue(queue)", addon)
+        shut_pos = addon.find("ShutdownDetachedUploadPass();")
+        up_shut_pos = addon.find("MigotoPort::UploadDeviceShutdown();")
+        self.assertGreaterEqual(shut_pos, 0)
+        self.assertGreater(up_shut_pos, shut_pos)
+
     def test_steady_state_no_retry_or_self_rearm_storms(self) -> None:
         port_vars = (ROOT / "source/main/reshade_addon/migoto/port_vars.cpp").read_text(encoding="utf-8")
         self.assertNotIn("RevertDeferredTextureFailure", port_vars)

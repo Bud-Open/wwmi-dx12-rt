@@ -326,6 +326,86 @@ else
 fi
 export WWMI_DX12_SEED_DIRS="$seed_dirs_win"
 export WWMI_DX12_RUNTIME_DIR="Z:${native_profile_root//\//\\}\\wwmi-runtime"
+# 持久化保存 ReShade「WWMI-DX12」面板勾选配置（如 A5/A5b/A5c/A12/A13/A14 等），
+# 退出后仍保持游戏 Win64 目录 100% 洁净；若外部已显式指定 WWMI_DX12_INI 则尊重外部值。
+if [[ -z "${WWMI_DX12_INI:-}" ]]; then
+    persistent_ini="$native_profile_root/wwmi-runtime/wwmi_dx12.ini"
+    wwmi_tree_abs="$(cd -- "$WWMI_TREE" && pwd -P)"
+    wwmi_tree_win="Z:${wwmi_tree_abs//\//\\}"
+    python3 - "$persistent_ini" "$wwmi_tree_win" <<'INI_SYNC_PY' || finish 1 "persistent-ini-failed"
+import os, sys
+from pathlib import Path
+
+ini_path = Path(sys.argv[1])
+wwmi_dir = sys.argv[2]
+
+if not ini_path.exists():
+    content = (
+        "; Persistent local wwmi-dx12 settings for play.sh (preserves overlay toggles across sessions).\r\n"
+        "[wwmi-dx12]\r\n"
+        f"wwmi_dir={wwmi_dir}\r\n"
+    )
+    ini_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = ini_path.with_suffix(".ini.tmp")
+    tmp.write_bytes(content.encode("utf-16"))
+    os.replace(tmp, ini_path)
+else:
+    raw = ini_path.read_bytes()
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = raw.decode("utf-16")
+    elif raw.startswith(b"\xef\xbb\xbf"):
+        text = raw.decode("utf-8-sig")
+    else:
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = raw.decode("latin-1")
+    lines = text.splitlines()
+    in_sec = False
+    found_sec = False
+    found_key = False
+    out = []
+    changed = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if in_sec and not found_key:
+                out.append(f"wwmi_dir={wwmi_dir}")
+                found_key = True
+                changed = True
+            in_sec = (stripped.lower() == "[wwmi-dx12]")
+            if in_sec:
+                found_sec = True
+            out.append(line)
+            continue
+        if in_sec and not stripped.startswith((";", "#")) and "=" in line:
+            k, v = line.split("=", 1)
+            if k.strip().lower() == "wwmi_dir":
+                if v.strip() != wwmi_dir:
+                    out.append(f"wwmi_dir={wwmi_dir}")
+                    changed = True
+                else:
+                    out.append(line)
+                found_key = True
+                continue
+        out.append(line)
+    if in_sec and not found_key:
+        out.append(f"wwmi_dir={wwmi_dir}")
+        changed = True
+    elif not found_sec:
+        if out and out[-1].strip():
+            out.append("")
+        out.append("[wwmi-dx12]")
+        out.append(f"wwmi_dir={wwmi_dir}")
+        changed = True
+    if changed:
+        tmp = ini_path.with_suffix(".ini.tmp")
+        tmp.write_bytes(("\r\n".join(out) + "\r\n").encode("utf-16"))
+        os.replace(tmp, ini_path)
+INI_SYNC_PY
+    export WWMI_DX12_INI="Z:${persistent_ini//\//\\}"
+    log "持久化配置：$persistent_ini"
+fi
 export WWMI_HYBRID_RASTER_MODE="$SKIN"
 # 继承的变量名虽为 CAPTURE_DIR，用于存放本轮会话独立日志，同时保持回调注册激活。
 runtime_dir="$(cd -- "$RUN_DIR/deploy" && pwd -P)" || finish 1 "runtime-dir-unavailable"

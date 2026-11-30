@@ -171,6 +171,8 @@ bool     QueueTextureUploadChecked(ID3D11Resource* dst, const D3D11_SUBRESOURCE_
     uint64_t seq = 0, bool is_fresh_create = false);
 void     QueueTextureUpload(ID3D11Resource* dst, const D3D11_SUBRESOURCE_DATA* data, UINT subresources, uint64_t seq = 0);
 void     FlushPendingUploads(ID3D12GraphicsCommandList* cl, bool allow_detached_world = false);
+bool     HasQueuedDetachedUploads() noexcept;
+bool     FlushDetachedUploadsOnly(ID3D12GraphicsCommandList* cl);
 void     CommitDetachedUploadsOnFence(ID3D12GraphicsCommandList* cl, ID3D12Fence* fence, uint64_t fence_value);
 void     AbortRecordedDetachedUploads(ID3D12GraphicsCommandList* cl);
 bool     PollDetachedUploadCompletions();

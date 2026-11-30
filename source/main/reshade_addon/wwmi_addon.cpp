@@ -98,6 +98,15 @@ static void on_destroy_swapchain(swapchain*, bool resize)
 extern void RtStopStructTexFallbackWorker();
 extern void TexReadbackRegisterPostExecute(HMODULE host);
 extern void TexReadbackUnregisterPostExecute();
+extern void DrainDetachedUploadsOnGameQueue(command_queue* queue);
+extern void ShutdownDetachedUploadPass();
+
+static void on_execute_command_list_with_upload_drain(command_queue* queue, command_list* cl)
+{
+    HP(execute_command_list)(queue, cl);
+    if (MigotoPort::HasQueuedDetachedUploads()) [[unlikely]]
+        DrainDetachedUploadsOnGameQueue(queue);
+}
 
 static void on_destroy_device(device*)
 {
@@ -114,6 +123,7 @@ static void on_destroy_device(device*)
     g_tex_defer.Stop();
     g_tex_gc.Stop();
     g_tex_replace.Stop();
+    ShutdownDetachedUploadPass();
     MigotoPort::UploadDeviceShutdown();
     PortApi::SaveSettingsOnExit();
 }
@@ -689,7 +699,7 @@ static void ActivateD3D12()
         if (bytes) *bytes = rb.bytes;
         return true;
     };
-    reshade::register_event<reshade::addon_event::execute_command_list>(OWN_DEVICE(HP(execute_command_list))); // submission order vs record order
+    reshade::register_event<reshade::addon_event::execute_command_list>(OWN_DEVICE(on_execute_command_list_with_upload_drain)); // submission order + GameQueue detached upload drain
     TexReadbackRegisterPostExecute(g_wwmi_host_module);
 
     reshade::register_event<reshade::addon_event::destroy_resource>(OWN_DEVICE(HP(destroy_resource)));
