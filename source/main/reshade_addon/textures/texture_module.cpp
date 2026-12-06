@@ -5,6 +5,7 @@
 // ===========================================================================
 #include "descriptor_publish_main.hpp"
 #include "texture_module.h"
+#include "../mods/catalog_reload_gate.hpp"
 #include "tex_dhash.h"
 #include "tex_dhash_table.h"
 #include "wwmi_upload_footprint.h"
@@ -119,11 +120,15 @@ void TexNoteVisualMipParent(uint32_t child, uint32_t parent)
         g_vis_parent_any.store(true, std::memory_order_release);
 }
 
-std::vector<std::pair<uint32_t, uint32_t>> TexCopyVisualMipParentsFor(const std::unordered_set<uint32_t>& parents)
+std::vector<std::pair<uint32_t, uint32_t>> TexCopyVisualMipParentsFor(
+    const std::unordered_set<uint32_t>& parents,
+    const std::vector<std::pair<uint32_t, uint32_t>>& prev_persisted)
 {
     if (parents.empty() || !g_vis_parent_any.load(std::memory_order_acquire)) return {};
     std::shared_lock l(g_vis_parent_mtx);
-    return g_vis_mip_parents.CollectForParents([&](uint32_t p) { return parents.count(p) != 0; });
+    return g_vis_mip_parents.CollectForParents(
+        [&](uint32_t p) { return parents.count(p) != 0; },
+        prev_persisted);
 }
 
 // A texture whose bytes never passed an upload hook: its mip0 copied to a readback buffer, hashed frames later.
@@ -545,6 +550,11 @@ bool GlobalTexSwap(ID3D12Device* dev, uint64_t heap_handle, uint32_t slot, ID3D1
         strcpy_s(t_tex_decline, "addon disabled");
         return false;
     }
+    wwmi::catalog_reload::CatalogReadGuard reload_guard;
+    if (!reload_guard) {
+        strcpy_s(t_tex_decline, "catalog reloading");
+        return false;
+    }
     if (!g_global_tex || g_disable_tex || !g_texovr_ready || !dev || !res || !heap_handle) {
         sprintf_s(t_tex_decline, "global_tex=%d disable_tex=%d texovr_ready=%d", (int)g_global_tex, (int)g_disable_tex,
             (int)g_texovr_ready);
@@ -644,6 +654,23 @@ void TexHoldForRetry(uint64_t res)
     if (!res) return;
     std::lock_guard l(g_tex_missed_mtx);
     g_tex_missed.insert(res);
+}
+
+void NoteDisabledTextureSlot(uint64_t heap_handle, uint32_t slot, uint64_t res)
+{
+    if (!heap_handle || !res || !g_tex_lineage || !g_texovr_ready) return;
+    uint32_t hash = 0;
+    bool     candidate = false;
+    {
+        std::shared_lock l(g_tex_mutex);
+        auto             d = g_tex_dims.find(res);
+        if (d != g_tex_dims.end()) candidate = d->second.hashable;
+        auto h = g_res_texhash.find(res);
+        if (h != g_res_texhash.end()) hash = h->second;
+    }
+    if (!candidate) return;
+    g_res_to_slot.put(res, { heap_handle, slot });
+    if (hash && TexRuleHashFor(hash)) TexHoldForRetry(res);
 }
 
 void TexRetryMissed(const char* why, bool quiet_if_none)

@@ -93,7 +93,7 @@ void LoadGeometryMods()
     if (g_wwmi_geom && !g_geom_loaded && g_d3d12_device && !g_wwmi_dir.empty()) {
         const unsigned generation = PortApi::LoadGeneration();
         auto discovered = ModLoader::EnumerateMods();
-        logger::probe("WWMI-LOAD phase=collect-start generation=%u directories=%zu", generation, discovered.size());
+        logger::info("WWMI-LOAD phase=collect-start generation=%u directories=%zu", generation, discovered.size());
         for (auto& dm : discovered) {
             struct ObjGroup {
                 std::wstring              ns;
@@ -101,7 +101,7 @@ void LoadGeometryMods()
             };
             std::vector<ObjGroup> groups;
             for (auto& ini : dm.inis) {
-                logger::probe("WWMI-LOAD phase=enumerated-ini generation=%u namespace='%s' ini='%s'",
+                logger::info("WWMI-LOAD phase=enumerated-ini generation=%u namespace='%s' ini='%s'",
                     generation, LoadSummaryUtf8(ini.ns).c_str(), LoadSummaryUtf8(ini.path).c_str());
                 auto git = std::find_if(groups.begin(), groups.end(),
                     [&](const ObjGroup& g) { return g.ns == ini.ns; });
@@ -128,7 +128,7 @@ void LoadGeometryMods()
                 gm.wcl_ns = groups[oi].ns; // their namespace for this unit's inis, asked once above
                 const int components = WwmiMod::ReadComponentsFromEngine(gm.wcl_ns, gm.mod);
                 const bool admitted = components > 0 && !gm.mod.comps.empty();
-                logger::probe("WWMI-LOAD phase=geometry-unit generation=%u namespace='%s' key=%d guid=%d components=%zu",
+                logger::info("WWMI-LOAD phase=geometry-unit generation=%u namespace='%s' key=%d guid=%d components=%zu",
                     generation, LoadSummaryUtf8(gm.wcl_ns).c_str(), admitted ? mod_id + 1 : 0, gm.mod.object_guid, gm.mod.comps.size());
                 if (!admitted) {
                     g_geomods.pop_back();
@@ -279,7 +279,7 @@ void LoadGeometryMods()
         }
         if (!g_geomods.empty()) FinalizeMergedRemap(); // one-time shared setup + g_merged_loaded
         g_geom_loaded = true;
-        logger::probe("WWMI-LOAD phase=collect-complete generation=%u mods=%zu components=%zu",
-            generation, g_geomods.size(), g_merged_comps.size());
+        logger::event("SESSION catalog gen=%u mods=%zu comps=%zu tex_rules=%zu",
+            generation, g_geomods.size(), g_merged_comps.size(), TexRulesNow().hash_to_rule.size());
     }
 }

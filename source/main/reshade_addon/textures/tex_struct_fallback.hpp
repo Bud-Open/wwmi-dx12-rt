@@ -64,7 +64,9 @@ void TexLookMarkCutoutMask(uint32_t hash);
 bool TexLookIsDdsPureWhite(const wchar_t* dds_path);
 uint32_t TexVisualParentOf(uint32_t hash);
 void TexNoteVisualMipParent(uint32_t child, uint32_t parent);
-std::vector<std::pair<uint32_t, uint32_t>> TexCopyVisualMipParentsFor(const std::unordered_set<uint32_t>& parents);
+std::vector<std::pair<uint32_t, uint32_t>> TexCopyVisualMipParentsFor(
+    const std::unordered_set<uint32_t>& parents,
+    const std::vector<std::pair<uint32_t, uint32_t>>& prev_persisted = {});
 
 namespace wwmi_struct_tex {
 
@@ -1197,6 +1199,7 @@ private:
         std::vector<std::tuple<uint64_t, int, uint32_t, std::string>> rows;
         std::vector<std::tuple<uint64_t, int, uint64_t, unsigned, uint32_t, std::string, uint32_t>> slot_rows;
         std::unordered_set<uint32_t> parent_hashes;
+        std::vector<std::pair<uint32_t, uint32_t>> prev_mips;
         std::vector<std::pair<uint32_t, uint32_t>> mip_rows;
         {
             std::lock_guard l(mtx_);
@@ -1210,23 +1213,28 @@ private:
             for (const auto& kv : disk_slot_cache_)
                 slot_rows.emplace_back(kv.first.fp, kv.first.comp, kv.first.ps_hash, kv.first.reg, kv.first.vfmt,
                     kv.second.fq, kv.second.source_lod);
+            prev_mips.reserve(persisted_mip_aliases_.size());
             for (uint64_t packed : persisted_mip_aliases_) {
                 const uint32_t child = static_cast<uint32_t>(packed >> 32);
                 const uint32_t parent = static_cast<uint32_t>(packed & 0xffffffffu);
-                if (child && parent && parent_hashes.count(parent))
-                    mip_rows.emplace_back(child, parent);
+                if (child && parent) prev_mips.emplace_back(child, parent);
             }
             disk_dirty_ = false;
         }
-        const auto live_mips = TexCopyVisualMipParentsFor(parent_hashes);
-        if (!live_mips.empty()) {
-            mip_rows.insert(mip_rows.end(), live_mips.begin(), live_mips.end());
+        mip_rows = TexCopyVisualMipParentsFor(parent_hashes, prev_mips);
+        if (!mip_rows.empty() || !prev_mips.empty()) {
+            std::unordered_set<uint64_t> canonical_set;
+            canonical_set.reserve(mip_rows.size());
+            for (const auto& mp : mip_rows)
+                canonical_set.insert((static_cast<uint64_t>(mp.first) << 32) | mp.second);
             std::lock_guard l(mtx_);
-            for (const auto& mp : live_mips)
-                persisted_mip_aliases_.insert((static_cast<uint64_t>(mp.first) << 32) | mp.second);
+            for (const auto& mp : prev_mips) {
+                const uint64_t packed = (static_cast<uint64_t>(mp.first) << 32) | mp.second;
+                if (!canonical_set.count(packed)) persisted_mip_aliases_.erase(packed);
+            }
+            for (uint64_t packed : canonical_set)
+                persisted_mip_aliases_.insert(packed);
         }
-        std::sort(mip_rows.begin(), mip_rows.end());
-        mip_rows.erase(std::unique(mip_rows.begin(), mip_rows.end()), mip_rows.end());
         const std::wstring p = DiskCachePath();
         if (p.empty()) return;
         const std::wstring tmp = p + L".tmp";
@@ -2078,9 +2086,44 @@ private:
             eff_dims[gi] = (std::max)(obs[gi].max_dim, (std::max)(rw, rh));
         }
 
-        std::vector<std::vector<CandEval>> evals(obs.size());
+        auto cooccurs_obs = [&](size_t gi, size_t gj) {
+            return cooccur.count(PairKey(obs[gi].lod, obs[gj].lod)) != 0;
+        };
 
+        // Collapse visually identical lower-resolution streaming mips onto their strictly
+        // higher-resolution canonical observation (defense-in-depth for cold caches / unlinked
+        // streaming chains so multiple mips of one form cannot split a TwinGroup or evict another
+        // form, while still inheriting their canonical parent's final binding).
+        std::vector<uint32_t> obs_vfmts(obs.size());
+        for (size_t gi = 0; gi < obs.size(); ++gi) obs_vfmts[gi] = obs[gi].vfmt;
+        const std::vector<int> dup_parent = FindVisualMipDuplicates(obs_vfmts, eff_dims, obs_refs, cooccurs_obs);
+
+        std::vector<size_t>              solve_to_obs;
+        std::vector<int>                 obs_to_solve(obs.size(), -1);
+        std::vector<std::vector<size_t>> cluster_members;
+        solve_to_obs.reserve(obs.size());
+        cluster_members.reserve(obs.size());
         for (size_t gi = 0; gi < obs.size(); ++gi) {
+            if (dup_parent[gi] >= 0) continue;
+            obs_to_solve[gi] = static_cast<int>(solve_to_obs.size());
+            solve_to_obs.push_back(gi);
+            cluster_members.push_back({ gi });
+        }
+        for (size_t gi = 0; gi < obs.size(); ++gi) {
+            const int p = dup_parent[gi];
+            if (p >= 0 && obs_to_solve[p] >= 0)
+                cluster_members[obs_to_solve[p]].push_back(gi);
+        }
+
+        const size_t                       ns = solve_to_obs.size();
+        std::vector<std::vector<CandEval>> evals(ns);
+        std::vector<PatchSig>              solve_refs(ns);
+        std::vector<uint32_t>              solve_dims(ns);
+
+        for (size_t si = 0; si < ns; ++si) {
+            const size_t gi = solve_to_obs[si];
+            solve_refs[si] = obs_refs[gi];
+            solve_dims[si] = eff_dims[gi];
             if (!obs_refs[gi].valid) continue;
             const uint32_t vfmt = obs[gi].vfmt;
 
@@ -2150,32 +2193,37 @@ private:
                     if (flat || ssim < 0.45 || comb < 0.50) continue;
                 }
 
-                evals[gi].push_back(CandEval{ static_cast<int>(ri), ssim, hist, comb, exact_fmt, c->exclusive, flat });
+                evals[si].push_back(CandEval{ static_cast<int>(ri), ssim, hist, comb, exact_fmt, c->exclusive, flat });
             }
-            std::sort(evals[gi].begin(), evals[gi].end(),
+            std::sort(evals[si].begin(), evals[si].end(),
                 [](const CandEval& a, const CandEval& b) { return a.combined > b.combined; });
         }
 
         const auto twins = FindTwinGroups(pool_sigs, [&](size_t ri, size_t rj) {
             return pool[ri]->exclusive && pool[rj]->exclusive && pool[ri]->dxgi_fmt == pool[rj]->dxgi_fmt;
         });
-        auto cooccurs = [&](size_t gi, size_t gj) {
-            return cooccur.count(PairKey(obs[gi].lod, obs[gj].lod)) != 0;
+        auto cooccurs = [&](size_t si, size_t sj) {
+            if (si == sj) return false;
+            for (size_t ga : cluster_members[si])
+                for (size_t gb : cluster_members[sj])
+                    if (cooccurs_obs(ga, gb)) return true;
+            return false;
         };
-        const auto match = SolveVisualAssignment(evals, obs_refs, eff_dims, twins, cooccurs);
+        const auto match = SolveVisualAssignment(evals, solve_refs, solve_dims, twins, cooccurs);
         const auto& assigned = match.assigned;
 
         // Evaluate confidence + twin-variant / direct-SSIM owner reconciliation and publish resolved entries
         std::vector<std::tuple<uint32_t, VisualResolvedEntry, double, double, bool>> resolved_batch;
         std::vector<std::pair<uint32_t, const std::wstring*>> revoked_bindings;
-        for (size_t gi = 0; gi < obs.size(); ++gi) {
-            const int chosen_ri = assigned[gi];
+        for (size_t si = 0; si < ns; ++si) {
+            const size_t gi = solve_to_obs[si];
+            const int    chosen_ri = assigned[si];
 
             // An occupied candidate or twin cannot be a rival in the same draw.
             auto taken_by_cooccur = [&](int ri) -> bool {
-                for (size_t gj = 0; gj < obs.size(); ++gj) {
-                    if (gj == gi || assigned[gj] < 0 || twins.cluster[assigned[gj]] != twins.cluster[ri]) continue;
-                    if (cooccurs(gi, gj)) return true;
+                for (size_t sj = 0; sj < ns; ++sj) {
+                    if (sj == si || assigned[sj] < 0 || twins.cluster[assigned[sj]] != twins.cluster[ri]) continue;
+                    if (cooccurs(si, sj)) return true;
                 }
                 return false;
             };
@@ -2183,17 +2231,19 @@ private:
             const CandEval*              chosen = nullptr;
             unsigned                     excl_same_all = 0;
             std::vector<const CandEval*> others;
-            for (const auto& ev : evals[gi]) {
+            for (const auto& ev : evals[si]) {
                 if (ev.exclusive && ev.exact_fmt) ++excl_same_all;
                 if (ev.ri == chosen_ri) {
                     chosen = &ev;
                 } else {
                     const bool claimed_direct = (ev.ssim < kDirectSsim) &&
-                        IsClaimedByOtherDirectSsim(gi, ev.ri, evals, assigned);
+                        IsClaimedByOtherDirectSsim(si, ev.ri, evals, assigned);
                     if (!ev.is_flat && (chosen_ri >= 0 || twins.colors[ev.ri] || claimed_direct)) {
-                        if (match.blocked[gi][ev.ri] || taken_by_cooccur(ev.ri) || claimed_direct) {
-                            if (twins.colors[ev.ri] || claimed_direct)
-                                revoked_bindings.emplace_back(obs[gi].lod, &pool[ev.ri]->fq);
+                        if (match.blocked[si][ev.ri] || taken_by_cooccur(ev.ri) || claimed_direct) {
+                            if (twins.colors[ev.ri] || claimed_direct) {
+                                for (size_t mem : cluster_members[si])
+                                    revoked_bindings.emplace_back(obs[mem].lod, &pool[ev.ri]->fq);
+                            }
                         } else if (chosen_ri >= 0) {
                             others.push_back(&ev);
                         }
@@ -2233,7 +2283,7 @@ private:
             const ModTexCandidate* win = pool[chosen_ri];
             // Preserve a previously persisted weak-twin binding across F10 / single-form reloads
             // when the other form has not been observed yet (unless the old twin was claimed by
-            // another row in this observation set or overridden by a direct high-SSIM match).
+            // another canonical row in this observation set or overridden by a direct high-SSIM match).
             if (chosen->ssim < kDirectSsim) {
                 auto pit = persisted_fqs.find(obs[gi].lod);
                 if (pit != persisted_fqs.end() && _wcsicmp(pit->second.c_str(), win->fq.c_str()) != 0) {
@@ -2244,11 +2294,11 @@ private:
                             break;
                         }
                     }
-                    if (old_ri >= 0 && !match.blocked[gi][old_ri] &&
+                    if (old_ri >= 0 && !match.blocked[si][old_ri] &&
                         twins.cluster[old_ri] == twins.cluster[chosen_ri]) {
                         bool claimed_by_other = false;
-                        for (size_t gj = 0; gj < obs.size(); ++gj) {
-                            if (gj != gi && assigned[gj] == old_ri) {
+                        for (size_t sj = 0; sj < ns; ++sj) {
+                            if (sj != si && assigned[sj] == old_ri) {
                                 claimed_by_other = true;
                                 break;
                             }
@@ -2257,12 +2307,15 @@ private:
                     }
                 }
             }
-            resolved_batch.emplace_back(
-                obs[gi].lod,
-                VisualResolvedEntry{ win->fq, win->name, static_cast<float>(chosen->combined), tier },
-                chosen->ssim,
-                chosen->hist,
-                win->exclusive);
+            const VisualResolvedEntry resolved_ent{ win->fq, win->name, static_cast<float>(chosen->combined), tier };
+            for (size_t mem : cluster_members[si]) {
+                resolved_batch.emplace_back(
+                    obs[mem].lod,
+                    resolved_ent,
+                    chosen->ssim,
+                    chosen->hist,
+                    win->exclusive);
+            }
         }
 
         if (resolved_batch.empty() && revoked_bindings.empty()) { mark_evaluated(); return; }

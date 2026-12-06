@@ -1094,6 +1094,7 @@ void STDMETHODCALLTYPE Dx12Context::ClearRenderTargetView(ID3D11RenderTargetView
     TransitionResource(b.cl, v->res, D3D12_RESOURCE_STATE_RENDER_TARGET);
     const FLOAT black[4] = { 0, 0, 0, 0 };
     b.cl->ClearRenderTargetView(v->cpu, ColorRGBA ? ColorRGBA : black, 0, nullptr);
+    NoteTrackedClear(b.cl);
 }
 
 void STDMETHODCALLTYPE Dx12Context::ClearDepthStencilView(ID3D11DepthStencilView* pDSV, UINT ClearFlags,
@@ -1112,6 +1113,7 @@ void STDMETHODCALLTYPE Dx12Context::ClearDepthStencilView(ID3D11DepthStencilView
     if (ClearFlags & D3D11_CLEAR_DEPTH) f |= D3D12_CLEAR_FLAG_DEPTH;
     if (ClearFlags & D3D11_CLEAR_STENCIL) f |= D3D12_CLEAR_FLAG_STENCIL;
     b.cl->ClearDepthStencilView(v->cpu, f, Depth, Stencil, 0, nullptr);
+    NoteTrackedClear(b.cl);
 }
 
 namespace {

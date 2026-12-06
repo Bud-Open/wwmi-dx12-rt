@@ -24,6 +24,7 @@ thread_local uint64_t wwmi_rt_section_token=0;
 #include "../rt/rt_hooks.h"
 #include "draw_ctx.h"
 #include "draw_inject.h"
+#include "../textures/tex_struct_fallback_api.h"
 #include "rt_hybrid_rfx_material.hpp"
 #include "ia_reloc_view.h"
 #include "../mods/wwmi_mod.h"
@@ -67,6 +68,19 @@ constexpr unsigned            kSkOversplitFrames = 3;
 static std::mutex             g_skcopy_mtx;
 static std::vector<SkCopyMod> g_skcopy;
 static unsigned               g_skcopy_gen = ~0u;
+
+void ResetDrawCompForReload()
+{
+    {
+        std::lock_guard l(g_comp_bone_mtx);
+        g_comp_bone.clear();
+    }
+    {
+        std::lock_guard l(g_skcopy_mtx);
+        g_skcopy.clear();
+        g_skcopy_gen = ~0u;
+    }
+}
 
 static SkBones SkBonesOf(ID3D12Resource* res, uint64_t va)
 {
@@ -776,9 +790,10 @@ static bool DrawComponentImpl(InjectFrame& fr, int dm, const WwmiMod::Component*
             uint64_t        x24_vb6_va = 0;
             uint32_t        x24_vb6_bytes = 0;
             uint8_t         x24_vb6_verdict = 0;
-            bool            rtpal_no_merge = false; // RTPAL published a palette for a component that merges no skeleton
-            SectionDraw     sd{ fr, dm, wc, hk, did, rfx_glow, rfx_tex,
-                x24_vb6_res, x24_vb6_va, x24_vb6_bytes, x24_vb6_verdict, rtpal_no_merge };
+            bool                     rtpal_no_merge = false; // RTPAL published a palette for a component that merges no skeleton
+            NonRtStructFallbackCache struct_fb_cache;
+            SectionDraw              sd{ fr, dm, wc, hk, did, rfx_glow, rfx_tex,
+                x24_vb6_res, x24_vb6_va, x24_vb6_bytes, x24_vb6_verdict, rtpal_no_merge, &struct_fb_cache };
             hk.drawindexed = [&](uint32_t c, uint32_t s2, uint32_t b2) {
                 if(!RtPortWorkRefused(d3d12_cl))SectionDrawIndexed(sd, c, s2, b2);
             };

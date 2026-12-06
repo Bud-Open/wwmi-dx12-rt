@@ -54,7 +54,7 @@ class TexUploadIsolationTests(unittest.TestCase):
         begin_pos = redraw_body.find("g_present_pass.Begin(")
         self.assertGreaterEqual(lock_pos, 0)
         self.assertGreater(begin_pos, lock_pos)
-        self.assertIn("g_present_pass.Begin(/*wait_if_busy=*/false)", redraw_body)
+        self.assertIn("g_present_pass.Begin(/*wait_if_busy=*/false, /*profile_gpu=*/false)", redraw_body)
         self.assertIn("FlushPendingUploads(present_cl, /*allow_detached_world=*/false)", redraw_body)
 
         # PresentPass::Submit must check Signal failure.

@@ -12,6 +12,7 @@
 #include "descriptor_publish_main.hpp"
 #include "published_descriptor.h"
 #include "rt_material_replica.hpp"
+#include "addon_disable_policy.hpp"
 #include <array>
 #include <bit>
 #include <functional>
@@ -130,7 +131,21 @@ void on_init_resource(device* device, const resource_desc& desc, const subresour
 {
     PreviousRegisterResource(device,res.handle,desc.type==resource_type::buffer?desc.buffer.size:0); // native descriptor identity, before the Mod guard
     if (g_addon_disabled) {
-        if (g_rt_blocked && !g_faulted && desc.type == resource_type::texture_2d) {
+        const bool rt_blocked = g_rt_blocked.load(std::memory_order_acquire);
+        const bool faulted = g_faulted.load(std::memory_order_acquire);
+        if (desc.type == resource_type::buffer &&
+            wwmi::addon_disable_policy::ShouldTrackDisabledBufferInit(rt_blocked, faulted)) {
+            if (auto* d3d12_res = reinterpret_cast<ID3D12Resource*>(res.handle)) {
+                const uint64_t va = d3d12_res->GetGPUVirtualAddress();
+                if (va != 0) {
+                    std::lock_guard lock(g_mem_mutex);
+                    g_va_to_res[va] = { (uint32_t)desc.buffer.size, d3d12_res, va };
+                    g_va_to_res[va].buffer_width = desc.buffer.size;
+                    g_res_to_va[res.handle] = va;
+                }
+            }
+        } else if (desc.type == resource_type::texture_2d &&
+            wwmi::addon_disable_policy::ShouldTrackDisabledTextureInit(faulted)) {
             {
                 std::lock_guard lock(g_tex_mutex);
                 g_tex_dims[res.handle] = { desc.texture.width, desc.texture.height, (uint32_t)desc.texture.format,
@@ -369,23 +384,39 @@ UnstampTally UnstampAll(void (*hold)(uint64_t res))
     for (const auto& [key, res] : sources) {
         if (!UnstampSlot(key.heap, key.offset)) continue;
         ++t.cpu_only;
-        if (hold) hold(res);
+        if (hold) {
+            if (res && key.heap) g_res_to_slot.put(res, key);
+            hold(res);
+        }
     }
     return t;
 }
 
 void SetAddonDisabled(bool dis)
 {
-    if (dis == g_addon_disabled.load()) return;
+    if (dis == g_addon_disabled.load(std::memory_order_acquire)) return;
+    const bool rt_blocked = g_rt_blocked.load(std::memory_order_acquire);
+    const bool faulted = g_faulted.load(std::memory_order_acquire);
     if (dis) {
-        const UnstampTally t = UnstampAll(nullptr);
-        g_addon_disabled.store(true);
-        logger::write("A1: addon DISABLED -- %u stamped slot(s) given the game's texture back, and %u of %zu still "
+        // Flip the gate BEFORE un-stamping so no concurrent GlobalTexSwap can re-stamp
+        // a descriptor slot behind UnstampAll.
+        g_addon_disabled.store(true, std::memory_order_release);
+        const bool hold = wwmi::addon_disable_policy::ShouldHoldTexturesOnDisable(rt_blocked, faulted);
+        const UnstampTally t = UnstampAll(hold ? TexHoldForRetry : nullptr);
+        logger::probe("A1: addon DISABLED (rt_blocked=%d faulted=%d hold=%d) -- %u stamped slot(s) given the game's texture back, and %u of %zu still "
                       "stamped in CPU-only heaps",
-            t.recorded, t.cpu_only, t.cpu_only_stamped);
+            (int)rt_blocked, (int)faulted, (int)hold, t.recorded, t.cpu_only, t.cpu_only_stamped);
     } else {
-        ResetDescriptorTracking(); // BEFORE the hooks resume: nothing may read a stale slot
-        g_addon_disabled.store(false);
+        // When the native descriptor publisher is live, OnNativeDescriptorWrite/Copy keeps
+        // previous_heaps continuously up to date during A1 bypass; resetting it would
+        // permanently wipe static CPU-only SRV heaps created at game startup.
+        if (wwmi::addon_disable_policy::ShouldResetDescriptorsOnEnable(descriptor_control != nullptr))
+            ResetDescriptorTracking();
+        g_addon_disabled.store(false, std::memory_order_release);
+        const bool retry = wwmi::addon_disable_policy::ShouldRetryHeldTexturesOnEnable(rt_blocked, faulted);
+        if (retry) TexRetryMissed("addon re-enabled (A1)");
+        logger::probe("A1: addon RE-ENABLED (rt_blocked=%d faulted=%d publisher_live=%d retry=%d)",
+            (int)rt_blocked, (int)faulted, (int)(descriptor_control != nullptr), (int)retry);
     }
 }
 

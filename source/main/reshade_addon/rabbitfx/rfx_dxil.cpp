@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "rfx_dxil.h"
+#include "rfx_decensor_policy.hpp"
 
 namespace {
 
@@ -177,7 +178,7 @@ void ReplaceAll(std::string& s, const std::string& from, const std::string& to)
     for (size_t i = 0; (i = s.find(from, i)) != std::string::npos; i += to.size()) s.replace(i, from.size(), to);
 }
 
-// The censor's discard chains, in the disassembly text: the opacity mask, the dither gate and the vertex mask.
+// The censor's discard chains, in the disassembly text: the 3x3 Bayer dither fade, the IGN dither gate and the vertex mask.
 std::string Decensor(Module& m, int in_list_node, RfxDxilResult& out)
 {
     out.decensored = 0;
@@ -190,81 +191,9 @@ std::string Decensor(Module& m, int in_list_node, RfxDxilResult& out)
         const size_t e = m.t.find('\n', p + 1);
         return m.t.substr(p + key.size(), e - (p + key.size()));
     };
+    const auto bayer = wwmi::rfx_decensor::NeutralizeBayerDitherOpacityMasks(m.t);
+    out.unmasked = bayer.total();
     const std::string dcall = "call void @dx.op.discard(i32 82, i1 ";
-    for (size_t p = 0; (p = m.t.find(dcall, p)) != std::string::npos; p += dcall.size()) {
-        const size_t      ce = m.t.find(')', p + dcall.size());
-        const std::string cond = m.t.substr(p + dcall.size(), ce - (p + dcall.size()));
-        if (cond.empty() || cond[0] != '%') continue;
-        const std::string cd = def_of(cond);
-        if (cd.rfind("fcmp fast olt float %", 0) != 0 || cd.find(", 0.000000e+00") == std::string::npos) continue;
-        const std::string y = cd.substr(cd.find('%'), cd.find(',') - cd.find('%'));
-        const std::string yd = def_of(y);
-        if (yd.rfind("fadd fast float %", 0) != 0 || yd.find(", 0xBFD5") == std::string::npos) continue;
-        const std::string x = yd.substr(yd.find('%'), yd.find(',') - yd.find('%'));
-        const std::string xd = def_of(x);
-        if (xd.rfind("call float @dx.op.binary.f32(i32 36, ", 0) != 0) continue; // FMin
-        const std::string key = "\n  " + y + " = " + yd;
-        const size_t      yp = m.t.find(key);
-        if (yp == std::string::npos) continue;
-        const size_t cpos = yp + key.size() - 18;          // the 18-char constant ends the line
-        if (m.t.compare(cpos, 6, "0xBFD5") != 0) continue; // trailing metadata would shift it
-        m.t.replace(cpos, 18, "1.000000e+00");
-        ++out.unmasked;
-    }
-    auto users = [&](const std::string& name) {
-        std::vector<std::pair<std::string, std::string>> r;
-        for (size_t p = 0; (p = m.t.find(name, p)) != std::string::npos; p += name.size()) {
-            const char nx = p + name.size() < m.t.size() ? m.t[p + name.size()] : '\0';
-            if (nx >= '0' && nx <= '9') continue;
-            const size_t      ls = m.t.rfind('\n', p) + 1;
-            const std::string line = m.t.substr(ls, m.t.find('\n', p) - ls);
-            const size_t      eq = line.find(" = ");
-            if (line.rfind("  %", 0) != 0 || eq == std::string::npos || ls + eq + 3 > p) continue;
-            r.emplace_back(line.substr(2, eq - 2), line.substr(eq + 3));
-        }
-        return r;
-    };
-    auto value_of = [](const std::string& op, double& v) {
-        if (op.size() == 18 && op.rfind("0x", 0) == 0) {
-            const unsigned long long bits = strtoull(op.c_str() + 2, nullptr, 16);
-            memcpy(&v, &bits, sizeof v);
-            return true;
-        }
-        char* end = nullptr;
-        v = strtod(op.c_str(), &end);
-        return end != op.c_str() && *end == '\0';
-    };
-    static const char kThirdOff[] = ", 0xBFD5";
-    for (size_t p = 0; (p = m.t.find(kThirdOff, p)) != std::string::npos; p += sizeof(kThirdOff) - 1) {
-        const size_t      ls = m.t.rfind('\n', p) + 1;
-        const size_t      le = m.t.find('\n', p);
-        const std::string line = m.t.substr(ls, le - ls);
-        const size_t      eq = line.find(" = fadd fast float %");
-        if (line.rfind("  %", 0) != 0 || eq == std::string::npos || le != p + 20) continue;
-        const std::string y = line.substr(2, eq - 2);
-        const size_t      x0 = eq + 19;
-        if (def_of(line.substr(x0, line.find(',', x0) - x0)).rfind("call float @dx.op.binary.f32(i32 36, ", 0) != 0) continue;
-        std::string v = y;
-        auto        us = users(v);
-        double      k = 0;
-        if (us.size() == 1 && us[0].second.rfind("fmul fast float " + v + ", ", 0) == 0 &&
-            value_of(us[0].second.substr(16 + v.size() + 2), k) && k > 0) {
-            v = us[0].first;
-            us = users(v);
-        }
-        double t = -1;
-        if (us.size() != 1 || us[0].second.rfind("fcmp fast olt float " + v + ", ", 0) != 0 ||
-            !value_of(us[0].second.substr(20 + v.size() + 2), t) || t < 0 || t > 0.01)
-            continue;
-        const std::string c = us[0].first;
-        const auto        cus = users(c);
-        if (cus.empty() || !std::all_of(cus.begin(), cus.end(), [&](const std::pair<std::string, std::string>& u) {
-                return u.second == "select i1 " + c + ", float 0.000000e+00, float 1.000000e+00";
-            }))
-            continue;
-        m.t.replace(p + 2, 18, "1.000000e+00");
-        ++out.unmasked;
-    }
     static const char        kIgn[] = "0x404A7DD040000000";
     std::vector<std::string> noise;
     for (size_t p = 0; (p = m.t.find(kIgn, p)) != std::string::npos; p += sizeof(kIgn) - 1) {
@@ -340,7 +269,7 @@ std::string Decensor(Module& m, int in_list_node, RfxDxilResult& out)
                 }
         }
     }
-    return "opacity mask: " + (out.unmasked ? std::to_string(out.unmasked) + " FMin - 1/3 threshold(s) -> +1" : std::string("none")) + ", dither gate: " + (out.degated ? std::to_string(out.degated) + " subtraction(s) -> -1" : std::string("none")) + ", vertex mask: " + (out.decensored ? std::to_string(out.decensored) + " COLOR0.w - 1/3 -> -0.15" : std::string("none"));
+    return "bayer cam-fade: " + (out.unmasked ? std::to_string(bayer.camera_volume_neutralized) + " vol + " + std::to_string(bayer.camera_scalar_neutralized) + " scalar (opacity/dissolve preserved)" : std::string("none")) + ", dither gate: " + (out.degated ? std::to_string(out.degated) + " subtraction(s) -> -1" : std::string("none")) + ", vertex mask: " + (out.decensored ? std::to_string(out.decensored) + " COLOR0.w - 1/3 -> -0.15" : std::string("none"));
 }
 
 // A float as LLVM IR spells it exactly: the hex of its double.

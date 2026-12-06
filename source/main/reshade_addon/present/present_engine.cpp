@@ -1,5 +1,6 @@
 #include "rt_cpu_profile.hpp"
 #include "tex_upload_policy.hpp"
+#include "present_redraw_policy.hpp"
 #include <dxgi1_4.h>
 #include "../observation/binding_client/wwmi_binding_client.hpp"
 // present_engine.cpp -- their engine's frame: the load probe on a new parse, and [Present] run with a command
@@ -63,7 +64,7 @@ struct PresentPass {
         ready = (ev != nullptr);
         return ready;
     }
-    ID3D12GraphicsCommandList* Begin(bool wait_if_busy = true)
+    ID3D12GraphicsCommandList* Begin(bool wait_if_busy = true, bool profile_gpu = true)
     {
         if (!ready) return nullptr;
         slot = (UINT)(counter % kRing);
@@ -84,8 +85,14 @@ struct PresentPass {
         if (FAILED(wwmi::binding_client::ResetCommandList(cl.Get(), alloc[slot].Get(), static_cast<ID3D12PipelineState*>(nullptr), 203))) return nullptr;
         RemovalPin::OnReset(cl.Get()); // a native Reset: ReShade's reset_command_list does not fire for it
         MigotoPort::ListBuffersForget(cl.Get());
-        HotPath::GpuOwnListBegin(cl.Get());
+        if (profile_gpu) HotPath::GpuOwnListBegin(cl.Get());
         return cl.Get();
+    }
+    void DiscardOpen()
+    {
+        if (!ready || !cl) return;
+        MigotoPort::ListBuffersForget(cl.Get());
+        wwmi::binding_client::CloseCommandList(cl.Get(), 204);
     }
     HRESULT Submit(ID3D12CommandQueue* game_queue)
     {
@@ -432,22 +439,30 @@ void EngineRedrawTick(command_queue* queue, swapchain* sc)
     GameClient(rw, rh, focused);
     std::lock_guard l(g_engine_frame_mtx);
     if (!g_present_pass.Init(g_d3d12_device)) return;
-    ID3D12GraphicsCommandList* const present_cl = g_present_pass.Begin(/*wait_if_busy=*/false);
+    ID3D12GraphicsCommandList* const present_cl = g_present_pass.Begin(/*wait_if_busy=*/false, /*profile_gpu=*/false);
     if (!present_cl) return;
-    auto* const     dev12 = (ID3D12Device*)sc->get_device()->get_native();
+    auto* const dev12 = (ID3D12Device*)sc->get_device()->get_native();
     auto* const q12 = (ID3D12CommandQueue*)queue->get_native();
     PortApi::SetFrameContext(dev12, present_cl, q12, (unsigned)rw, (unsigned)rh, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN,
         (ID3D12Resource*)sc->get_current_back_buffer().handle, D3D12_RESOURCE_STATE_PRESENT, nullptr);
-    const unsigned long long own_draws_before = MigotoPort::OwnListDrawsIssued();
-    PortApi::PresentRedraw();
-    ID3D12CommandQueue* subq = q12;
-    if (g_present_on_game_queue)
-        if (const void* gq = g_claim_exec_queue.load(std::memory_order_relaxed))
-            subq = reinterpret_cast<ID3D12CommandQueue*>(const_cast<void*>(gq));
-    if (g_present_flush_immediate_first && MigotoPort::OwnListDrawsIssued() != own_draws_before) queue->flush_immediate_command_list();
-    MigotoPort::FlushPendingUploads(present_cl, /*allow_detached_world=*/false);
-    MigotoPort::BackBufferRestore(present_cl, D3D12_RESOURCE_STATE_PRESENT);
-    g_present_pass.Submit(subq);
+    {
+        MigotoPort::ScopedCommandListActivityTracker activity(present_cl);
+        PortApi::PresentRedraw();
+        if (wwmi::present_redraw_policy::ShouldFlushImmediateBeforeRedraw(
+                activity.Snapshot(), g_present_flush_immediate_first))
+            queue->flush_immediate_command_list();
+        MigotoPort::FlushPendingUploads(present_cl, /*allow_detached_world=*/false);
+        MigotoPort::BackBufferRestore(present_cl, D3D12_RESOURCE_STATE_PRESENT);
+        if (wwmi::present_redraw_policy::ShouldSubmitRedrawList(activity.Snapshot())) {
+            ID3D12CommandQueue* subq = q12;
+            if (g_present_on_game_queue)
+                if (const void* gq = g_claim_exec_queue.load(std::memory_order_relaxed))
+                    subq = reinterpret_cast<ID3D12CommandQueue*>(const_cast<void*>(gq));
+            g_present_pass.Submit(subq);
+        } else {
+            g_present_pass.DiscardOpen();
+        }
+    }
     PortApi::SetFrameContext(dev12, nullptr, q12, (unsigned)rw, (unsigned)rh, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN,
         nullptr, D3D12_RESOURCE_STATE_COMMON, nullptr);
 }

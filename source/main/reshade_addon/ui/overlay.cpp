@@ -7,6 +7,7 @@
 #include "../instrumentation/diagnostics.h"
 #include "../migoto/frame_analysis_driver.h"
 #include "../mods/skeleton.h"
+#include "../mods/catalog_reload_gate.hpp"
 #include "../mods/claim_state.h" // ModOnScreen: the per-component isolate list shows the mods on screen
 #include "../textures/texture_module.h"
 #include "../textures/tex_dhash_table.h"
@@ -498,10 +499,13 @@ void DrawOverlay(effect_runtime*)
     {
         bool dis = rt_pack_active ? g_rt_user_disabled.load(std::memory_order_acquire) : g_addon_disabled.load();
         if (NCheckbox("A1", rt_pack_active ? "Disable mods (F6 toggles)" : "Disable addon (F6 toggles)", &dis)) {
-            if (rt_pack_active)
+            if (rt_pack_active) {
                 g_rt_user_disabled.store(dis, std::memory_order_release);
-            else
+                logger::critical_event("OVERLAY: A1 RT mods %s", dis ? "DISABLED" : "ENABLED");
+            } else {
                 SetAddonDisabled(dis);
+                logger::critical_event("OVERLAY: A1 non-RT addon %s", dis ? "DISABLED" : "ENABLED");
+            }
         }
         if (dis) {
             ImGui::TextColored({ 1, 0.4f, 0.4f, 1 }, rt_pack_active
@@ -511,8 +515,9 @@ void DrawOverlay(effect_runtime*)
         }
     }
 
-    if (NCheckbox("A2", "Debug log (wwmi_dx12_addon.log -- attach it to bug reports)", &g_debug)) {
+    if (NCheckbox("A2", "Verbose debug log (lightweight session log is always saved to runtime\\logs\\wwmi_dx12_candidate-*.log; enable A2 only for deep troubleshooting)", &g_debug)) {
         SetDiagnostics(g_debug, g_log_verbosity);
+        logger::event("OVERLAY: A2 debug=%d level=%d", (int)g_debug, g_log_verbosity);
         if (!g_addon_ini_path.empty())
             WritePrivateProfileStringW(L"wwmi-dx12", L"debug", g_debug ? L"1" : L"0", g_addon_ini_path.c_str());
     }
@@ -523,15 +528,22 @@ void DrawOverlay(effect_runtime*)
                 WritePrivateProfileStringW(L"wwmi-dx12", L"log_level", g_log_verbosity == 1 ? L"1" : L"2", g_addon_ini_path.c_str());
         }
     }
-    if (NCheckbox("A4", "Decensor", &g_decensor) && !g_addon_ini_path.empty())
-        WritePrivateProfileStringW(L"wwmi-dx12", L"decensor", g_decensor ? L"1" : L"0", g_addon_ini_path.c_str());
-    if (NCheckbox("A5", "Hide UID (bottom-right overlay; optionally Esc menu & Friends list)", &g_hide_uid) && !g_addon_ini_path.empty())
-        WritePrivateProfileStringW(L"wwmi-dx12", L"hide_uid", g_hide_uid ? L"1" : L"0", g_addon_ini_path.c_str());
+    if (NCheckbox("A4", "Decensor", &g_decensor)) {
+        logger::event("OVERLAY: A4 decensor=%d", (int)g_decensor);
+        if (!g_addon_ini_path.empty())
+            WritePrivateProfileStringW(L"wwmi-dx12", L"decensor", g_decensor ? L"1" : L"0", g_addon_ini_path.c_str());
+    }
+    if (NCheckbox("A5", "Hide UID (bottom-right overlay; optionally Esc menu & Friends list)", &g_hide_uid)) {
+        logger::event("OVERLAY: A5 hide_uid=%d", (int)g_hide_uid);
+        if (!g_addon_ini_path.empty())
+            WritePrivateProfileStringW(L"wwmi-dx12", L"hide_uid", g_hide_uid ? L"1" : L"0", g_addon_ini_path.c_str());
+    }
     if (g_hide_uid) {
         ImGui::Indent();
         bool keep_menus = g_hide_uid_keep_menus.load(std::memory_order_relaxed);
         if (NCheckbox("A5b", "Keep UID visible in Esc menu & Friends list (bottom-right overlay only)", &keep_menus)) {
             g_hide_uid_keep_menus.store(keep_menus, std::memory_order_release);
+            logger::event("OVERLAY: A5b hide_uid_keep_menus=%d", (int)keep_menus);
             if (!g_addon_ini_path.empty())
                 WritePrivateProfileStringW(L"wwmi-dx12", L"hide_uid_keep_menus", keep_menus ? L"1" : L"0", g_addon_ini_path.c_str());
         }
@@ -541,6 +553,7 @@ void DrawOverlay(effect_runtime*)
         bool hide_coords = g_hide_coords.load(std::memory_order_relaxed);
         if (NCheckbox("A5c", "Hide bottom-left coordinates (position / timestamp readout)", &hide_coords)) {
             g_hide_coords.store(hide_coords, std::memory_order_release);
+            logger::event("OVERLAY: A5c hide_coords=%d", (int)hide_coords);
             if (!g_addon_ini_path.empty())
                 WritePrivateProfileStringW(L"wwmi-dx12", L"hide_coords", hide_coords ? L"1" : L"0", g_addon_ini_path.c_str());
         }
@@ -633,8 +646,9 @@ void DrawOverlay(effect_runtime*)
     if (logger::unlimited())
         ImGui::TextColored({ 1, 1, 0, 1 }, "verbose log ON");
     if (NButton("B1", "Reload mods (re-reads every mod ini)")) {
-        g_reload_requested.store(true);
-        logger::write("RELOAD: requested from overlay -- will run at the next frame boundary");
+        g_reload_trigger.store(static_cast<int>(wwmi::catalog_reload::Trigger::Overlay), std::memory_order_release);
+        g_reload_requested.store(true, std::memory_order_release);
+        logger::critical_event("RELOAD: requested from overlay -- will run at the next frame boundary");
     }
 #endif
     ImGui::Separator();
@@ -647,7 +661,7 @@ void DrawOverlay(effect_runtime*)
         DrawPerformanceSummary();
         if (g_perf.ReportRunning())
             ImGui::TextColored({ 1, 1, 0, 1 }, "Recording the report: %.0f s left", g_perf.ReportSecondsLeft());
-        else if (NButton("A18", "Save a 10-second performance report next to wwmi_dx12_addon.log"))
+        else if (NButton("A18", "Save a 10-second performance report in the runtime logs folder"))
             g_perf.RequestReport();
         if (!g_perf.LastReport().empty()) ImGui::TextDisabled("Saved: %s", g_perf.LastReport().c_str());
         if (g_perf.HaveShown() && ImGui::CollapsingHeader("Performance details")) DrawPerformanceDetails(g_perf.Shown());
@@ -746,35 +760,42 @@ void DrawOverlay(effect_runtime*)
             }
         }
         NCheckbox("B17", "Skip passes w/o bones@root13 (draw vanilla) [spiral test]", &g_skip_no_bone13);
-        if (ImGui::CollapsingHeader("Per-component isolate (Hide / Vanilla / Freeze)")) {
-            if (!g_merged_loaded || g_merged_comps.empty()) {
-                ImGui::TextDisabled("  no components loaded");
+        {
+            wwmi::catalog_reload::CatalogReadGuard reload_guard;
+            if (!reload_guard) {
+                ImGui::TextDisabled("  reloading mod catalog...");
             } else {
-                if (NButton("B18", "Clear all component isolation"))
-                    for (auto& e : g_merged_comps) e.hide = e.vanilla = e.freeze = false;
-                ImGui::TextDisabled("  H = hide draw   V = vanilla (skip mod)   F = freeze (bind pose)");
-                size_t shown = 0;
-                for (size_t i = 0; i < g_merged_comps.size(); ++i) {
-                    MergedComp& mc = g_merged_comps[i];
-                    if (!ModOnScreen(mc.mod_id) && !(mc.hide || mc.vanilla || mc.freeze)) continue; // an isolated one stays visible
-                    ++shown;
-                    ImGui::PushID((int)i);
-                    ImGui::Checkbox("H", &mc.hide);
-                    ImGui::SameLine();
-                    ImGui::Checkbox("V", &mc.vanilla);
-                    ImGui::SameLine();
-                    ImGui::Checkbox("F", &mc.freeze);
-                    ImGui::SameLine();
-                    ImGui::Text("mod %d comp %d  (fi=%u  n=%u)", mc.mod_id, mc.comp_idx, mc.first_index, mc.match_count);
-                    ImGui::PopID();
+                if (ImGui::CollapsingHeader("Per-component isolate (Hide / Vanilla / Freeze)")) {
+                    if (!g_merged_loaded || g_merged_comps.empty()) {
+                        ImGui::TextDisabled("  no components loaded");
+                    } else {
+                        if (NButton("B18", "Clear all component isolation"))
+                            for (auto& e : g_merged_comps) e.hide = e.vanilla = e.freeze = false;
+                        ImGui::TextDisabled("  H = hide draw   V = vanilla (skip mod)   F = freeze (bind pose)");
+                        size_t shown = 0;
+                        for (size_t i = 0; i < g_merged_comps.size(); ++i) {
+                            MergedComp& mc = g_merged_comps[i];
+                            if (!ModOnScreen(mc.mod_id) && !(mc.hide || mc.vanilla || mc.freeze)) continue; // an isolated one stays visible
+                            ++shown;
+                            ImGui::PushID((int)i);
+                            ImGui::Checkbox("H", &mc.hide);
+                            ImGui::SameLine();
+                            ImGui::Checkbox("V", &mc.vanilla);
+                            ImGui::SameLine();
+                            ImGui::Checkbox("F", &mc.freeze);
+                            ImGui::SameLine();
+                            ImGui::Text("mod %d comp %d  (fi=%u  n=%u)", mc.mod_id, mc.comp_idx, mc.first_index, mc.match_count);
+                            ImGui::PopID();
+                        }
+                        if (!shown) ImGui::TextDisabled("  no mod on screen");
+                    }
                 }
-                if (!shown) ImGui::TextDisabled("  no mod on screen");
+                if (g_merged_loaded)
+                    ImGui::TextColored({ 0, 1, 1, 1 }, "  comps=%zu", g_merged_comps.size());
+                else
+                    ImGui::TextDisabled("  merged remap not loaded (no geometry mod loaded)");
             }
         }
-        if (g_merged_loaded)
-            ImGui::TextColored({ 0, 1, 1, 1 }, "  comps=%zu", g_merged_comps.size());
-        else
-            ImGui::TextDisabled("  merged remap not loaded (no geometry mod loaded)");
     }
     NCheckbox("B19", "Disable VB Injection", &g_disable_vb);
     NCheckbox("B20", "One merged skeleton per copy of a character drawn at once (off: the copies share one and can mix)", &g_skel_copies);

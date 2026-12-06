@@ -4,6 +4,7 @@
 #include "../addon_common.h"
 #include "draw_hook.h"
 #include "../mods/claim_state.h"
+#include "../mods/catalog_reload_gate.hpp"
 #include "../mods/skeleton.h"
 #include "../mods/layout_registry.h"
 #include "../hooks/pipeline_hooks.h"
@@ -26,6 +27,8 @@ bool on_draw_indexed_body(command_list* cmd_list, uint32_t index_count, uint32_t
     if (g_faulted || !g_is_dx12) return false;
     if (g_addon_disabled)
         return RtTryGpuSkinDraw(cmd_list,index_count,instance_count,first_index,vertex_offset,first_instance);
+    wwmi::catalog_reload::CatalogReadGuard reload_guard;
+    if (!reload_guard) return false;
     PortApi::NextDrawCall();
     MigotoPort::FrameAnalysisDrawScope fa_scope;
     uint64_t                           vs_hash = 0;

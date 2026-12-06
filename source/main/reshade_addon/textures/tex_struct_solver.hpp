@@ -464,6 +464,118 @@ VisualAssignment SolveVisualAssignment(const std::vector<std::vector<CandEval>>&
     return result;
 }
 
+// True when two non-flat 5-patch signatures capture the same native texture at different
+// streaming mip levels: high global SSIM + histogram similarity AND tight per-patch color
+// and pixel agreement on their common downsampled grid (strictly tighter than FindTwinGroups'
+// differing-patch threshold so distinct character forms/outfits are never merged).
+inline bool AreSameTextureMips(const PatchSig& a, const PatchSig& b, double* out_ssim = nullptr)
+{
+    if (!a.valid || !b.valid || a.is_flat() || b.is_flat()) return false;
+    const uint32_t pw = (std::min)(a.pw, b.pw);
+    const uint32_t ph = (std::min)(a.ph, b.ph);
+    const uint32_t nch = (std::min)(a.nch, b.nch);
+    if (!pw || !ph || nch < 3 || (a.pw % pw) || (a.ph % ph) || (b.pw % pw) || (b.ph % ph)) return false;
+    const size_t need_a = static_cast<size_t>(kPatches) * a.pw * a.ph * a.nch;
+    const size_t need_b = static_cast<size_t>(kPatches) * b.pw * b.ph * b.nch;
+    if (a.px.size() < need_a || b.px.size() < need_b) return false;
+
+    const auto [ssim, hist] = ComparePatchSigs(a, b);
+    if (ssim < 0.90 || hist < 0.85) return false;
+
+    auto downsample_rgb = [&](const PatchSig& s) -> std::vector<float> {
+        const uint32_t fx = s.pw / pw;
+        const uint32_t fy = s.ph / ph;
+        std::vector<float> out(static_cast<size_t>(kPatches) * pw * ph * 3, 0.f);
+        for (int k = 0; k < kPatches; ++k) {
+            for (uint32_t y = 0; y < s.ph; ++y) {
+                const uint32_t dy = y / fy;
+                for (uint32_t x = 0; x < s.pw; ++x) {
+                    const uint32_t dx = x / fx;
+                    const size_t   si = ((static_cast<size_t>(k) * s.ph + y) * s.pw + x) * s.nch;
+                    const size_t   di = ((static_cast<size_t>(k) * ph + dy) * pw + dx) * 3;
+                    for (uint32_t c = 0; c < 3; ++c) out[di + c] += static_cast<float>(s.px[si + c]);
+                }
+            }
+        }
+        const float inv = 1.f / static_cast<float>(fx * fy);
+        if (fx != 1 || fy != 1)
+            for (float& v : out) v *= inv;
+        return out;
+    };
+
+    const std::vector<float> va = downsample_rgb(a);
+    const std::vector<float> vb = downsample_rgb(b);
+    const size_t             patch_px = static_cast<size_t>(pw) * ph;
+    for (int k = 0; k < kPatches; ++k) {
+        double       ma[3]{}, mb[3]{};
+        double       abs_diff = 0.0;
+        const size_t base = static_cast<size_t>(k) * patch_px * 3;
+        for (size_t i = 0; i < patch_px; ++i) {
+            for (size_t c = 0; c < 3; ++c) {
+                const double xa = va[base + i * 3 + c];
+                const double xb = vb[base + i * 3 + c];
+                ma[c] += xa;
+                mb[c] += xb;
+                abs_diff += std::abs(xa - xb);
+            }
+        }
+        for (size_t c = 0; c < 3; ++c) {
+            ma[c] /= static_cast<double>(patch_px);
+            mb[c] /= static_cast<double>(patch_px);
+        }
+        const bool blank_a = (ma[0] + ma[1] + ma[2] == 0.0);
+        const bool blank_b = (mb[0] + mb[1] + mb[2] == 0.0);
+        if (blank_a != blank_b) return false;
+        if (blank_a) continue;
+        const double mean_dist = (std::abs(ma[0] - mb[0]) + std::abs(ma[1] - mb[1]) + std::abs(ma[2] - mb[2])) / 3.0;
+        const double mad = abs_diff / static_cast<double>(patch_px * 3);
+        if (mean_dist > 5.0 || mad > 10.0) return false;
+    }
+    if (out_ssim) *out_ssim = ssim;
+    return true;
+}
+
+// Find lower-resolution observations that are visually identical to a strictly higher-resolution
+// (>=2x) non-co-occurring observation of the same format (unlinked streaming mip chains, e.g. on
+// cold cache before CopyTextureRegion/sub-mip lineage is recorded).
+// Returns `parent_idx[gi] = canonical_higher_res_idx` (or -1 if `gi` is a canonical observation).
+template <class Cooccurs>
+std::vector<int> FindVisualMipDuplicates(
+    const std::vector<uint32_t>& vfmts,
+    const std::vector<uint32_t>& dims,
+    const std::vector<PatchSig>& refs,
+    Cooccurs cooccurs)
+{
+    const size_t     n = refs.size();
+    std::vector<int> parent_idx(n, -1);
+    for (size_t gi = 0; gi < n; ++gi) {
+        if (!dims[gi] || !refs[gi].valid || refs[gi].is_flat()) continue;
+        int      best_parent = -1;
+        uint32_t best_dim = 0;
+        double   best_ssim = -1.0;
+        for (size_t gj = 0; gj < n; ++gj) {
+            if (gj == gi || vfmts[gj] != vfmts[gi]) continue;
+            if (!dims[gj] || dims[gj] / 2 < dims[gi]) continue;
+            if (cooccurs(gi, gj)) continue;
+            double ssim = -1.0;
+            if (!AreSameTextureMips(refs[gi], refs[gj], &ssim)) continue;
+            if (best_parent < 0 || dims[gj] > best_dim || (dims[gj] == best_dim && ssim > best_ssim)) {
+                best_parent = static_cast<int>(gj);
+                best_dim = dims[gj];
+                best_ssim = ssim;
+            }
+        }
+        parent_idx[gi] = best_parent;
+    }
+    for (size_t gi = 0; gi < n; ++gi) {
+        int cur = parent_idx[gi];
+        for (int hop = 0; hop < 8 && cur >= 0 && parent_idx[cur] >= 0; ++hop)
+            cur = parent_idx[cur];
+        parent_idx[gi] = cur;
+    }
+    return parent_idx;
+}
+
 inline const char* VisualTier(const CandEval& chosen, unsigned excl_same_all, double margin,
     bool twin_pair, double non_twin_margin, bool has_rivals)
 {
@@ -543,10 +655,10 @@ inline bool IsBinaryCutoutMaskLowMip(const CutoutMaskStats& st) noexcept
         (black_frac >= 0.001 || (white_frac >= 0.80 && dark_frac >= 0.001));
 }
 
-// Exact mip-chain equivalence table mapping streaming sub-mip hashes (e.g. 1024px sub1)
-// to their higher-resolution mip0 parent hash. Any sub-mip hash observed under >=2
-// unrelated root parents (e.g. blank/shared placeholder mips) is permanently marked
-// ambiguous and never aliased.
+// Order-independent mip-chain equivalence DAG mapping streaming sub-mip hashes (e.g. 256/512/1024px)
+// to their highest-resolution canonical mip0 root hash. Multi-hop edges (e.g. 512->2048, 512->1024,
+// 1024->2048) resolve identically regardless of arrival or disk-load order, while any sub-mip whose
+// observed parents reach >=2 unrelated roots (or overflow kMaxParents) resolves to 0 (ambiguous).
 class VisualMipParentTable {
 public:
     static constexpr uint32_t kAmbiguous = 0xFFFFFFFFu;
@@ -555,62 +667,168 @@ public:
     uint32_t Resolve(uint32_t hash) const noexcept
     {
         if (!hash || hash == kAmbiguous || map_.empty()) return 0;
-        uint32_t cur = hash;
-        for (int hop = 0; hop < 4; ++hop) {
-            auto it = map_.find(cur);
-            if (it == map_.end()) break;
-            const uint32_t next = it->second;
-            if (!next || next == kAmbiguous || next == cur || next == hash)
-                return (cur != hash && next != kAmbiguous) ? cur : 0;
-            cur = next;
-        }
-        return cur != hash ? cur : 0;
+        const uint32_t root = ResolveRoot(hash);
+        return (root && root != kAmbiguous && root != hash) ? root : 0;
     }
 
     bool Note(uint32_t child, uint32_t parent)
     {
         if (!child || !parent || child == parent || child == kAmbiguous || parent == kAmbiguous) return false;
-        const uint32_t p_root = RootOrSelf(parent);
-        if (p_root == child) return false;
+        if (CanReach(parent, child, true)) return false; // strict cycle guard
         auto it = map_.find(child);
         if (it == map_.end()) {
             if (map_.size() >= kMaxEntries) return false;
-            map_.emplace(child, parent);
+            Node n{};
+            n.parents[0] = parent;
+            n.count = 1;
+            map_.emplace(child, n);
             return true;
         }
-        if (it->second == parent || it->second == kAmbiguous) return false;
-        const uint32_t e_root = RootOrSelf(it->second);
-        if (e_root == p_root) {
-            if (it->second != p_root) {
-                it->second = p_root;
-                return true;
-            }
-            return false;
+        Node& n = it->second;
+        if (n.overflow) return false;
+        for (uint8_t i = 0; i < n.count; ++i) {
+            if (n.parents[i] == parent) return false;
         }
-        it->second = kAmbiguous;
+        // If an existing parent already lies above `parent` (e.g. child->2048 and 1024->2048 are
+        // already known when child->1024 arrives), `parent` is strictly redundant.
+        for (uint8_t i = 0; i < n.count; ++i) {
+            if (CanReach(parent, n.parents[i], false)) return false;
+        }
+        // Drop any existing parent that `parent` already supersedes (e.g. child->1024 superseded
+        // by child->2048 when 1024->2048 is known) to keep each node compact.
+        uint8_t kept = 0;
+        for (uint8_t i = 0; i < n.count; ++i) {
+            if (!CanReach(n.parents[i], parent, false)) n.parents[kept++] = n.parents[i];
+        }
+        n.count = kept;
+        if (n.count < Node::kMaxParents) {
+            n.parents[n.count++] = parent;
+            return true;
+        }
+        n.count = 0;
+        n.overflow = true;
         return true;
     }
 
+    // Export canonical (child, root) pairs for disk persistence, pruning stale intermediate hops
+    // once a higher root satisfies `keep_parent`, and dropping edges that became ambiguous.
     template <class ParentPred>
-    std::vector<std::pair<uint32_t, uint32_t>> CollectForParents(ParentPred keep_parent) const
+    std::vector<std::pair<uint32_t, uint32_t>> CollectForParents(
+        ParentPred keep_parent,
+        const std::vector<std::pair<uint32_t, uint32_t>>& prev_persisted = {}) const
     {
         std::vector<std::pair<uint32_t, uint32_t>> out;
         for (const auto& kv : map_) {
-            if (kv.second == kAmbiguous) continue;
             const uint32_t root = Resolve(kv.first);
             if (root && keep_parent(root)) out.emplace_back(kv.first, root);
         }
+        for (const auto& mp : prev_persisted) {
+            const uint32_t child = mp.first;
+            const uint32_t prev_parent = mp.second;
+            if (!child || !prev_parent || child == prev_parent || !keep_parent(prev_parent)) continue;
+            const uint32_t root = Resolve(child);
+            if (!root || keep_parent(root)) continue;
+            if (root == prev_parent || CanReach(prev_parent, root, false))
+                out.emplace_back(child, prev_parent);
+        }
+        std::sort(out.begin(), out.end());
+        out.erase(std::unique(out.begin(), out.end()), out.end());
         return out;
     }
 
 private:
-    uint32_t RootOrSelf(uint32_t h) const noexcept
+    struct Node {
+        static constexpr uint8_t kMaxParents = 8;
+        std::array<uint32_t, kMaxParents> parents{};
+        uint8_t count = 0;
+        bool    overflow = false;
+    };
+
+    static constexpr int    kMaxHops = 8;
+    static constexpr size_t kMaxVisit = 32;
+
+    bool CanReach(uint32_t from, uint32_t target, bool on_overflow) const noexcept
     {
-        const uint32_t r = Resolve(h);
-        return r ? r : h;
+        if (from == target) return true;
+        std::array<uint32_t, kMaxVisit> queue{};
+        size_t head = 0, tail = 0;
+        queue[tail++] = from;
+        while (head < tail) {
+            const uint32_t u = queue[head++];
+            auto it = map_.find(u);
+            if (it == map_.end()) continue;
+            const Node& n = it->second;
+            if (n.overflow) continue;
+            for (uint8_t i = 0; i < n.count; ++i) {
+                const uint32_t p = n.parents[i];
+                if (p == target) return true;
+                bool seen = false;
+                for (size_t k = 0; k < tail; ++k) {
+                    if (queue[k] == p) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) {
+                    if (tail >= kMaxVisit) return on_overflow;
+                    queue[tail++] = p;
+                }
+            }
+        }
+        return false;
     }
 
-    std::unordered_map<uint32_t, uint32_t> map_;
+    uint32_t ResolveRoot(uint32_t start) const noexcept
+    {
+        if (!start || start == kAmbiguous) return kAmbiguous;
+        auto sit = map_.find(start);
+        if (sit == map_.end()) return start;
+        if (!sit->second.overflow && sit->second.count == 1) {
+            uint32_t cur = sit->second.parents[0];
+            for (int hop = 0; hop < kMaxHops; ++hop) {
+                auto it = map_.find(cur);
+                if (it == map_.end()) return cur;
+                if (it->second.overflow || it->second.count == 0) return kAmbiguous;
+                if (it->second.count != 1) break;
+                const uint32_t next = it->second.parents[0];
+                if (!next || next == cur || next == start) return kAmbiguous;
+                cur = next;
+            }
+        }
+        std::array<uint32_t, kMaxVisit> queue{};
+        size_t head = 0, tail = 0;
+        queue[tail++] = start;
+        uint32_t common_root = 0;
+        while (head < tail) {
+            const uint32_t u = queue[head++];
+            auto it = map_.find(u);
+            if (it == map_.end()) {
+                if (!common_root) common_root = u;
+                else if (common_root != u) return kAmbiguous;
+                continue;
+            }
+            const Node& n = it->second;
+            if (n.overflow || n.count == 0) return kAmbiguous;
+            for (uint8_t i = 0; i < n.count; ++i) {
+                const uint32_t p = n.parents[i];
+                if (!p || p == kAmbiguous || p == start) return kAmbiguous;
+                bool seen = false;
+                for (size_t k = 0; k < tail; ++k) {
+                    if (queue[k] == p) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) {
+                    if (tail >= kMaxVisit) return kAmbiguous;
+                    queue[tail++] = p;
+                }
+            }
+        }
+        return common_root ? common_root : kAmbiguous;
+    }
+
+    std::unordered_map<uint32_t, Node> map_;
 };
 
 // Pure opaque white neutralizer DDS detector (e.g. mod-supplied white mask clear texture).

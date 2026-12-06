@@ -137,22 +137,55 @@ void on_present_body(command_queue* queue, swapchain* sc)
             s_notice_until = ~0ull;
         }
     }
+    { // Emit one-shot mode transition into the lightweight always-on session log.
+        static int s_last_mode = -1;
+        const int  mode = g_rt_blocked ? (RtPackFrameActive() ? 2 : 1) : 0;
+        if (mode != s_last_mode) {
+            s_last_mode = mode;
+            const char* name = (mode == 2) ? "rt-hybrid(rt_pack=1)"
+                : (mode == 1)              ? "rt-blocked(rt_pack=0)"
+                                           : "non-rt";
+            ::logger::event("SESSION mode=%s", name);
+        }
+    }
     { // F6 (no modifiers) toggles A1. Polled before the bypass return below, so it also turns the addon back on.
         extern std::atomic<bool> g_rt_user_disabled;
         static bool s_f6 = false;
         const bool  f6 = GameKeyDown(VK_F6);
-        if (f6 && !s_f6 && !g_faulted) {
-            if (g_rt_blocked) {
+        if (f6 && !s_f6) {
+            if (g_faulted) {
+                ::logger::critical_event("HOTKEY: F6 ignored (g_faulted=1)");
+            } else if (g_rt_blocked) {
                 if (RtPackFrameActive()) {
                     const bool next = !g_rt_user_disabled.load(std::memory_order_acquire);
                     g_rt_user_disabled.store(next, std::memory_order_release);
-                    ::logger::write("HOTKEY: F6 RT mods %s", next ? "DISABLED" : "ENABLED");
+                    ::logger::critical_event("HOTKEY: F6 RT mods %s", next ? "DISABLED" : "ENABLED");
+                } else {
+                    ::logger::critical_event("HOTKEY: F6 ignored (g_rt_blocked=1 rt_pack_active=0)");
                 }
             } else {
-                SetAddonDisabled(!g_addon_disabled.load());
+                const bool next = !g_addon_disabled.load(std::memory_order_acquire);
+                SetAddonDisabled(next);
+                ::logger::critical_event("HOTKEY: F6 non-RT addon %s", next ? "DISABLED" : "ENABLED");
             }
         }
         s_f6 = f6;
+    }
+    { // F10 (no modifiers) triggers unified RT + non-RT mod & ini hot-reload at the next frame boundary.
+        static bool s_f10 = false;
+        const bool  f10 = GameKeyDown(VK_F10);
+        if (f10 && !s_f10) {
+            if (g_faulted) {
+                ::logger::critical_event("HOTKEY: F10 ignored (g_faulted=1)");
+            } else if (g_rt_blocked && !RtPackFrameActive()) {
+                ::logger::critical_event("HOTKEY: F10 ignored (g_rt_blocked=1 rt_pack_active=0)");
+            } else if (g_addon_disabled && !RtPackFrameActive()) {
+                ::logger::critical_event("HOTKEY: F10 ignored (non-RT addon disabled)");
+            } else {
+                wwmi::present_reload::RequestReload(wwmi::catalog_reload::Trigger::HotkeyF10);
+            }
+        }
+        s_f10 = f10;
     }
     VerboseTick();
     if (wwmi::uid_hide_policy::ShouldNoteUidBackBuffer(
@@ -199,18 +232,40 @@ void on_present_body(command_queue* queue, swapchain* sc)
 static void FrameStep(command_queue* queue, swapchain* sc, bool at_present)
 {
     std::lock_guard frame_lock(EngineFrameMutex());
+    wwmi::catalog_reload::CatalogReloadScope reload_scope(RtBeginCatalogReload, RtEndCatalogReload);
+    wwmi::catalog_reload::Trigger            reload_trig = wwmi::catalog_reload::Trigger::None;
+    const auto                               reload_t0 = std::chrono::steady_clock::now();
+    bool                                     did_reload = false;
     PortProbeTick(queue, sc);
     ConfigWatchTick();
     UpdateSkinBand(); // keep the skin-pool VA band tracking the learned char VB0s (auto re-derive across patches)
     SeedHeartbeat();
-    // Manual reload (B1) runs on the render thread, at the frame boundary.
-    if (g_reload_requested.exchange(false)) {
-        ModLoader::Reload(); // -> g_reload_pending, applied by Tick() just below
-        g_texovr_ready = false;
-        logger::write("RELOAD: engine state cleared (g_texovr_ready=0) -- inis will be re-parsed");
+    // Unified F10 / overlay hot-reload runs on the render thread at the frame boundary under CatalogReloadScope.
+    if (wwmi::present_reload::TakeReloadRequest(&reload_trig)) {
+        logger::critical_event("WWMI-LOAD phase=hot-reload-begin mode=non-rt trigger=%s frame=%u existing_mods=%zu",
+            wwmi::catalog_reload::TriggerName(reload_trig), g_frame_id, g_geomods.size());
+        reload_scope.Enter();
+        wwmi::present_reload::FlushAndClearModCatalog(queue, /*unstamp_game_heaps*/ true);
+        ReloadAddonIniConfig();
+        PortApi::RequestReload();
+        if (g_skip_engine_tick) PortApi::ProcessPendingReload();
+        did_reload = true;
     }
     ModLoader::Tick();
     if (!g_skip_engine_tick) EngineFrameTick(queue, sc, at_present);
+    {
+        static unsigned s_prepared_gen = ~0u;
+        const unsigned  cur_gen = PortApi::LoadGeneration();
+        if (s_prepared_gen != cur_gen) {
+            if (!g_geomods.empty()) {
+                reload_scope.Enter();
+                wwmi::present_reload::FlushAndClearModCatalog(queue, /*unstamp_game_heaps*/ true);
+                did_reload = true;
+            }
+            g_geom_loaded = false;
+            s_prepared_gen = cur_gen;
+        }
+    }
     {
         const bool detached_done = MigotoPort::PollDetachedUploadCompletions();
         const bool deferred_pub = g_tex_defer.PublishReady();
@@ -285,6 +340,14 @@ static void FrameStep(command_queue* queue, swapchain* sc, bool at_present)
     LoadGeometryMods();
     PROF(PROF_PresTail); // on_present's tail: shapekey / ibhash drain / diag
     SkRefreshModHashes();
+    const bool was_reloading = reload_scope.Active();
+    reload_scope.Leave();
+    if (did_reload || was_reloading) {
+        TexRetryMissed("F10 hot reload");
+        logger::critical_event("WWMI-LOAD phase=hot-reload-done mode=non-rt trigger=%s gen=%u mods=%zu comps=%zu ms=%.1f",
+            wwmi::catalog_reload::TriggerName(reload_trig), PortApi::LoadGeneration(),
+            g_geomods.size(), g_merged_comps.size(), logger::ms_since(reload_t0));
+    }
     MigotoPort::SkCapDrain();
     {
         PROF(PROF_IbHashDrain);

@@ -158,11 +158,16 @@ void OnNativeDescriptorWrite(uint64_t api,const WWMI_DescriptorWrite_v1* packet,
             if(!fast_ok)return;
             try{NotePublishedView(*packet);}catch(...){}
             try{
-                if(!g_addon_disabled&&packet->kind==WWMI_DESCRIPTOR_SRV&&packet->resource){
-                    if(written.tex_cand&&
-                        !GlobalTexSwap(reinterpret_cast<ID3D12Device*>(fast_native_dev),r.heap,r.slot,written.res)&&
-                        g_texnoswap_arm.load(std::memory_order_relaxed)>0)
-                        TexNoSwapNote(r.heap,r.slot,written.res,"write");
+                if(packet->kind==WWMI_DESCRIPTOR_SRV&&packet->resource&&written.tex_cand){
+                    if(!g_addon_disabled){
+                        if(!GlobalTexSwap(reinterpret_cast<ID3D12Device*>(fast_native_dev),r.heap,r.slot,written.res)&&
+                            g_texnoswap_arm.load(std::memory_order_relaxed)>0)
+                            TexNoSwapNote(r.heap,r.slot,written.res,"write");
+                    }else if(wwmi::addon_disable_policy::ShouldNoteDisabledTextureSlot(
+                                 g_rt_blocked.load(std::memory_order_relaxed),
+                                 g_faulted.load(std::memory_order_relaxed))){
+                        NoteDisabledTextureSlot(r.heap,r.slot,packet->resource);
+                    }
                 }
             }catch(...){}
             return;
@@ -229,11 +234,16 @@ void OnNativeDescriptorWrite(uint64_t api,const WWMI_DescriptorWrite_v1* packet,
     try{NotePublishedView(*packet);}catch(...){}
     admission.release(); // GlobalTexSwap is a new raw write to this same slot.
     try{
-        if(r.heap&&!g_addon_disabled&&packet->kind==WWMI_DESCRIPTOR_SRV&&packet->resource){
-            if(written.tex_cand&&
-                !GlobalTexSwap(reinterpret_cast<ID3D12Device*>(pair.device),r.heap,r.slot,written.res)&&
-                g_texnoswap_arm.load(std::memory_order_relaxed)>0)
-                TexNoSwapNote(r.heap,r.slot,written.res,"write");
+        if(r.heap&&packet->kind==WWMI_DESCRIPTOR_SRV&&packet->resource&&written.tex_cand){
+            if(!g_addon_disabled){
+                if(!GlobalTexSwap(reinterpret_cast<ID3D12Device*>(pair.device),r.heap,r.slot,written.res)&&
+                    g_texnoswap_arm.load(std::memory_order_relaxed)>0)
+                    TexNoSwapNote(r.heap,r.slot,written.res,"write");
+            }else if(wwmi::addon_disable_policy::ShouldNoteDisabledTextureSlot(
+                         g_rt_blocked.load(std::memory_order_relaxed),
+                         g_faulted.load(std::memory_order_relaxed))){
+                NoteDisabledTextureSlot(r.heap,r.slot,packet->resource);
+            }
         }
     }catch(...){} // the native write and its origin are already published
 }

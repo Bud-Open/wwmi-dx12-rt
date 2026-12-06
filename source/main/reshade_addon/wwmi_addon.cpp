@@ -6,6 +6,7 @@
 #include "descriptor_publish_main.hpp"
 #include "instrumentation/uav_observe.h"
 #include <shlwapi.h>
+#include <dxgi1_4.h>
 #include <algorithm>
 #include <cwctype>
 #include <filesystem>
@@ -26,6 +27,7 @@
 #include "textures/tex_gc.h"
 #include "textures/tex_replace.h"
 #include "migoto/dx12_wrap.h" // BackBufferForget
+#include "migoto/dxc_custom_shader.h"
 #include "migoto/mod_ui_shield.h"
 #include "migoto/port_toggles.h" // g_buffers_in_vram
 #include "instrumentation/removal_pin.h"
@@ -54,6 +56,33 @@ ID3D12InfoQueue* g_infoq = nullptr;
 
 static ID3D12InfoQueue1* s_infoq1 = nullptr;
 static DWORD             s_infoq1_cookie = 0;
+
+void ReloadAddonIniConfig()
+{
+    if (g_addon_ini_path.empty()) return;
+    const wchar_t* ini = g_addon_ini_path.c_str();
+    const bool     debug = GetPrivateProfileIntW(L"wwmi-dx12", L"debug", 0, ini) != 0;
+    const int      lvl = GetPrivateProfileIntW(L"wwmi-dx12", L"log_level", g_log_verbosity, ini);
+    SetDiagnostics(debug, (lvl < 1) ? 1 : (lvl > 2) ? 2 : lvl);
+
+    g_decensor = GetPrivateProfileIntW(L"wwmi-dx12", L"decensor", 0, ini) != 0;
+    g_hide_uid = GetPrivateProfileIntW(L"wwmi-dx12", L"hide_uid", 0, ini) != 0;
+    g_hide_uid_keep_menus.store(GetPrivateProfileIntW(L"wwmi-dx12", L"hide_uid_keep_menus", 0, ini) != 0, std::memory_order_release);
+    g_hide_coords.store(GetPrivateProfileIntW(L"wwmi-dx12", L"hide_coords", 0, ini) != 0, std::memory_order_release);
+#ifdef WWMI_DEBUG
+    g_hide_outline = GetPrivateProfileIntW(L"wwmi-dx12", L"hide_outline", 0, ini) != 0;
+#endif
+    g_texlod_resemblance.store(GetPrivateProfileIntW(L"wwmi-dx12", L"lod_resemblance", 1, ini) != 0, std::memory_order_release);
+    g_texlod_cache.store(GetPrivateProfileIntW(L"wwmi-dx12", L"lod_cache", 1, ini) != 0, std::memory_order_release);
+    g_tex_dhash_filters = GetPrivateProfileIntW(L"wwmi-dx12", L"texture_filters", 1, ini) != 0;
+    g_tex_dhash.SetEnabled(g_tex_dhash_filters);
+    g_tex_struct_fallback = GetPrivateProfileIntW(L"wwmi-dx12", L"tex_struct_fallback", 1, ini) != 0;
+    {
+        char sf_env[16]{};
+        if (GetEnvironmentVariableA("WWMI_DX12_STRUCT_FALLBACK", sf_env, (DWORD)std::size(sf_env)) > 0)
+            g_tex_struct_fallback = (sf_env[0] != '0');
+    }
+}
 
 static void __stdcall OnDebugLayerMessage(
     D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY sev, D3D12_MESSAGE_ID id, LPCSTR, void*)
@@ -172,6 +201,19 @@ static void on_init_device(device* dev)
 
         auto* d3d12_dev = reinterpret_cast<ID3D12Device*>(dev->get_native());
         g_d3d12_device = d3d12_dev;
+        if (d3d12_dev) {
+            Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
+            Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+            if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && factory &&
+                SUCCEEDED(factory->EnumAdapterByLuid(d3d12_dev->GetAdapterLuid(), IID_PPV_ARGS(&adapter))) && adapter) {
+                DXGI_ADAPTER_DESC1 ad{};
+                if (SUCCEEDED(adapter->GetDesc1(&ad))) {
+                    ::logger::event("SESSION gpu='%ls' vid=0x%04x did=0x%04x vram_mb=%llu",
+                        ad.Description, (unsigned)ad.VendorId, (unsigned)ad.DeviceId,
+                        (unsigned long long)(ad.DedicatedVideoMemory >> 20));
+                }
+            }
+        }
         if (g_dx12_debug_layer && d3d12_dev && !g_infoq) {
             if (SUCCEEDED(d3d12_dev->QueryInterface(IID_PPV_ARGS(&g_infoq))) && g_infoq) {
                 g_infoq->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_CORRUPTION, FALSE);
@@ -815,6 +857,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE ww
             break;
         }
     }
+    MigotoPort::SetCustomShaderDxcDir((g_cso_dir + L"\\dxc").c_str());
     UavObserve::g_probe.configure(GetPrivateProfileIntW(L"wwmi-dx12", L"uav_observe", 0, ini_path.c_str()) != 0);
     g_heap_to_res.probe_retire_hook.store(+[](uint64_t h) { UavObserve::g_probe.heap_destroy(h); }, std::memory_order_release);
     // The candidate writes exclusively to this launch's results directory; game logs are untouched.
@@ -906,6 +949,13 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE ww
     g_tex_watch_ms = GetPrivateProfileIntW(L"wwmi-dx12", L"tex_watch_ms", 2000, ini_path.c_str());
     g_tex_vram_cap_mb = GetPrivateProfileIntW(L"wwmi-dx12", L"tex_vram_cap_mb", 0, ini_path.c_str());
 #endif
+    ::logger::event("SESSION start build=%s %s reshade_api=%u env=%s d3d_compiler=%s decensor=%d hide_uid=%d hide_coords=%d struct_fallback=%d tex_filters=%d skin_mode=%s debug=%d",
+        WWMI_VERSION, WWMI_BUILD_SHA, g_reshade_api,
+        MigotoPort::IsRunningUnderWine() ? "wine-proton" : "windows",
+        MigotoPort::PreferDxcForCustomShaders() ? "dxc-hv2018" : "d3dcompiler",
+        (int)g_decensor, (int)g_hide_uid, (int)g_hide_coords.load(std::memory_order_relaxed),
+        (int)g_tex_struct_fallback, (int)g_tex_dhash_filters,
+        WwmiIsHybridBaseSkinMode() ? "base" : "exact", (int)g_debug);
     ::logger::write("Config: decensor=%d hide_uid=%d hide_uid_keep_menus=%d hide_coords=%d lod_resemblance=%d lod_cache=%d buffers_in_vram=%d tex_mod_budget=%s tex_distance=%d tex_struct_fallback=%d texture_filters=%d",
         (int)g_decensor, (int)g_hide_uid, (int)g_hide_uid_keep_menus.load(std::memory_order_relaxed),
         (int)g_hide_coords.load(std::memory_order_relaxed),

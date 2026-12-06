@@ -2,6 +2,7 @@
 // See dispatch_parts.h.
 #include "../addon_common.h"
 #include "../mods/shader_alias.h"
+#include "../mods/catalog_reload_gate.hpp"
 #include "../rt/rt_hooks.h" // RT: the BLAS rings, the RTPAL recorder, RTBONES / RTSKINREAD
 #include "../instrumentation/gpu_timer.h"
 #include "dispatch_parts.h"
@@ -11,6 +12,8 @@ bool on_dispatch(command_list* cmd_list, uint32_t group_count_x, uint32_t group_
 {
     PROF(PROF_Dispatch);
     if (g_addon_disabled || !g_is_dx12) return false;
+    wwmi::catalog_reload::CatalogReadGuard reload_guard;
+    if (!reload_guard) return false;
     MigotoPort::FrameAnalysisDrawScope fa_scope; // see on_draw_indexed_body: g_fa_mtx first, one hook at a time while armed
     uint64_t                           cs_hash = 0;
     cmd_list->get_private_data(s_iid_cs_hash, &cs_hash);

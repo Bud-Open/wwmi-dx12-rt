@@ -161,9 +161,9 @@ int Filter(void* exception_pointers, const char* where)
 {
     EXCEPTION_POINTERS*     ep = (EXCEPTION_POINTERS*)exception_pointers;
     const DWORD             code = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionCode : 0;
+    const char*             nm = CodeName(code);
     static std::atomic<int> n{ 0 };
     if (n.fetch_add(1) < 16) {
-        const char* nm = CodeName(code);
         if (g_cs_ready) EnterCriticalSection(&g_cs);
         FILE* f = nullptr;
         if (!_wfopen_s(&f, g_path, L"a") && f) {
@@ -194,6 +194,8 @@ int Filter(void* exception_pointers, const char* where)
         if (g_cs_ready) LeaveCriticalSection(&g_cs);
     }
     g_faulted.store(true);
+    logger::critical_event("FAULT caught in %s: %s (0x%08X) -- addon stopped until restart",
+        where ? where : "?", nm ? nm : "exception", code);
     return EXCEPTION_EXECUTE_HANDLER; // swallow: skip this callback, keep the frame alive
 }
 

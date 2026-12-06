@@ -26,11 +26,13 @@ inline void set_build_id(const char* id)
 
 _locale_t utf8_locale();
 
-void write(_Printf_format_string_ const char* fmt, ...);  // level 1: errors / warnings / must-know events
-void info(_Printf_format_string_ const char* fmt, ...);   // level 2
-void trace(_Printf_format_string_ const char* fmt, ...);  // level 3
-void probe(_Printf_format_string_ const char* fmt, ...); // bounded probe only, independent of global log level
-void report(_Printf_format_string_ const char* fmt, ...); // level 1, never rate-limited: a removal / stall / crash report, a line that paces itself
+void write(_Printf_format_string_ const char* fmt, ...);          // level 1: errors / warnings / must-know events
+void info(_Printf_format_string_ const char* fmt, ...);           // level 2
+void trace(_Printf_format_string_ const char* fmt, ...);          // level 3
+void event(_Printf_format_string_ const char* fmt, ...);          // always-on lightweight session event (rate-limited, capped when A2=OFF, user-path redacted)
+void critical_event(_Printf_format_string_ const char* fmt, ...); // always-on critical event (FAULT/HOTKEY/RELOAD; bypasses minimal line cap, user-path redacted)
+void probe(_Printf_format_string_ const char* fmt, ...);          // bounded probe only, independent of global log level
+void report(_Printf_format_string_ const char* fmt, ...);         // level 1, never rate-limited: a removal / stall / crash report, a line that paces itself
 
 void set_unlimited(bool on);
 bool unlimited();

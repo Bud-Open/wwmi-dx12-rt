@@ -1,4 +1,5 @@
 #include "log.h"
+#include "log_event_policy.hpp"
 #include <string>
 #include <atomic>
 #include <unordered_map>
@@ -81,6 +82,27 @@ std::unordered_map<const char*, Site> g_sites; // by format string; under g_log_
 std::atomic<bool>                     g_unlimited{ false };
 constexpr double                      kBurst = 100.0;
 constexpr double                      kRefillMs = 10000.0;
+MinimalLogBudget                      g_minimal_budget;
+
+std::string EnvStringUtf8(const wchar_t* name)
+{
+    wchar_t wbuf[1024]{};
+    const DWORD n = GetEnvironmentVariableW(name, wbuf, (DWORD)std::size(wbuf));
+    if (!n || n >= std::size(wbuf)) return {};
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, wbuf, (int)n, nullptr, 0, nullptr, nullptr);
+    if (bytes <= 0) return {};
+    std::string out((size_t)bytes, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wbuf, (int)n, out.data(), bytes, nullptr, nullptr);
+    return out;
+}
+
+void GetRedactRoots(std::string& up, std::string& lh)
+{
+    static const std::string kUserProfile = EnvStringUtf8(L"USERPROFILE");
+    static const std::string kLinuxHome = EnvStringUtf8(L"HOME");
+    up = kUserProfile;
+    lh = kLinuxHome;
+}
 }
 
 void set_unlimited(bool on)
@@ -96,10 +118,28 @@ bool unlimited()
     return g_unlimited.load(std::memory_order_relaxed);
 }
 
-static void vwrite(const char* fmt, va_list args, bool limited = true)
+static void vwrite(const char* fmt, va_list args, bool limited = true, bool redact = false,
+    bool check_minimal_cap = false, EventPriority prio = EventPriority::Normal)
 {
     if (!g_log_file) return;
     EnterCriticalSection(&g_log_cs);
+
+    if (check_minimal_cap) {
+        bool emit_cap_notice = false;
+        if (!g_minimal_budget.ShouldEmit(g_level >= 1, prio, kDefaultMinimalLogLineCap, &emit_cap_notice)) {
+            if (emit_cap_notice) {
+                SYSTEMTIME t;
+                GetLocalTime(&t);
+                fprintf(g_log_file,
+                    "[%02d:%02d:%02d.%03d] SESSION-LOG-CAP: reached %u lightweight session lines (A2=OFF); "
+                    "only critical events (FAULT/HOTKEY/RELOAD) will continue to be logged\n",
+                    t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, kDefaultMinimalLogLineCap);
+                fflush(g_log_file);
+            }
+            LeaveCriticalSection(&g_log_cs);
+            return;
+        }
+    }
 
     unsigned dropped = 0;
     bool     notice = false;
@@ -129,7 +169,14 @@ static void vwrite(const char* fmt, va_list args, bool limited = true)
     char buf[4096];
     int  n = _vsnprintf_s_l(buf, sizeof(buf), _TRUNCATE, fmt, utf8_locale(), args);
     if (n < 0) n = (int)strnlen(buf, sizeof(buf) - 1); // truncated: emit what fitted
-    fwrite(buf, 1, (size_t)n, g_log_file);
+    if (redact) {
+        std::string up, lh;
+        GetRedactRoots(up, lh);
+        const std::string clean = RedactUserPath(std::string_view(buf, (size_t)n), up, lh);
+        fwrite(clean.data(), 1, clean.size(), g_log_file);
+    } else {
+        fwrite(buf, 1, (size_t)n, g_log_file);
+    }
     if (dropped) fprintf(g_log_file, " [+%u not shown]", dropped);
     fputc('\n', g_log_file);
     if (notice)
@@ -175,6 +222,20 @@ void trace(_Printf_format_string_ const char* fmt, ...)
     va_list args;
     va_start(args, fmt);
     vwrite(fmt, args);
+    va_end(args);
+}
+void event(_Printf_format_string_ const char* fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    vwrite(fmt, args, /*limited*/ true, /*redact*/ true, /*check_minimal_cap*/ true, EventPriority::Normal);
+    va_end(args);
+}
+void critical_event(_Printf_format_string_ const char* fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    vwrite(fmt, args, /*limited*/ true, /*redact*/ true, /*check_minimal_cap*/ true, EventPriority::Critical);
     va_end(args);
 }
 void probe(_Printf_format_string_ const char* fmt, ...)

@@ -269,6 +269,126 @@ static void VisualMipParentEquivalence()
     // CollectForParents exports only unambiguous children of persisted parents
     const auto exported = t.CollectForParents([](uint32_t p) { return p == 0x32be8842u; });
     assert(exported.size() == 2);
+
+    // Out-of-order multi-hop chain (e.g. lexicographic disk load: 512->2048, 512->1024,
+    // 256->512, 256->2048, 256->1024 BEFORE 1024->2048 arrives): must NOT permanently poison
+    // 512 or 256 as ambiguous; once 1024->2048 connects the chain, all levels resolve to 2048.
+    constexpr uint32_t kMip256 = 0x11110001u;
+    constexpr uint32_t kMip512 = 0x22220002u;
+    constexpr uint32_t kMip1024 = 0x44440004u;
+    constexpr uint32_t kMip2048 = 0x33330003u; // intentionally sorts before kMip1024
+    VisualMipParentTable dag;
+    assert(dag.Note(kMip512, kMip2048));
+    assert(dag.Resolve(kMip512) == kMip2048);
+    assert(dag.Note(kMip512, kMip1024));
+    assert(dag.Resolve(kMip512) == 0); // unproven until kMip1024 -> kMip2048 links them
+    assert(dag.Note(kMip256, kMip512));
+    assert(dag.Note(kMip256, kMip2048));
+    assert(dag.Note(kMip256, kMip1024));
+    assert(dag.Resolve(kMip256) == 0);
+    assert(dag.Note(kMip1024, kMip2048));
+    assert(dag.Resolve(kMip1024) == kMip2048);
+    assert(dag.Resolve(kMip512) == kMip2048);
+    assert(dag.Resolve(kMip256) == kMip2048);
+    // Transitive cycle guard across multi-parent DAG
+    assert(!dag.Note(kMip2048, kMip256));
+    assert(dag.Resolve(kMip2048) == 0);
+    assert(dag.Resolve(kMip256) == kMip2048);
+
+    // Truly unrelated placeholder sub-mip remains ambiguous and overflows cleanly
+    constexpr uint32_t kSharedPlaceholder = 0x99990001u;
+    for (uint32_t i = 1; i <= 10; ++i) dag.Note(kSharedPlaceholder, 0x80000000u + i);
+    assert(dag.Resolve(kSharedPlaceholder) == 0);
+    assert(!dag.Note(kSharedPlaceholder, kMip2048));
+
+    // Canonical disk export drops redundant intermediate hops once root is persisted,
+    // drops ambiguous children, and preserves intermediate hops only while root isn't persisted yet.
+    const std::vector<std::pair<uint32_t, uint32_t>> stale_prev{
+        { kMip512, kMip1024 },
+        { kMip256, kMip512 },
+        { kMip256, kMip1024 },
+        { kSharedPlaceholder, kMip2048 },
+    };
+    const auto canon_both = dag.CollectForParents(
+        [](uint32_t p) { return p == kMip1024 || p == kMip2048; }, stale_prev);
+    assert((canon_both == std::vector<std::pair<uint32_t, uint32_t>>{
+        { kMip256, kMip2048 }, { kMip512, kMip2048 }, { kMip1024, kMip2048 } }));
+
+    const auto interim_only = dag.CollectForParents(
+        [](uint32_t p) { return p == kMip1024; }, stale_prev);
+    assert((interim_only == std::vector<std::pair<uint32_t, uint32_t>>{
+        { kMip256, kMip1024 }, { kMip512, kMip1024 } }));
+}
+
+static void VisualMipDuplicateCollapse()
+{
+    const Rgb form_a_patch{ 28, 25, 23 }, form_b_patch{ 49, 54, 63 }, common{ 155, 145, 135 };
+    const auto cand_a = Signature(form_a_patch, common);
+    const auto cand_b = Signature(form_b_patch, common);
+    const auto twins = Twins(cand_a, cand_b);
+
+    const auto ref_a_2048 = Signature(form_a_patch, { 100, 130, 185 }, true);
+    auto       ref_a_512 = ref_a_2048;
+    // Slight mip-filter / BC quantization jitter (+2) on lower streaming mip
+    for (size_t i = 0; i < ref_a_512.px.size(); i += 4) {
+        for (size_t c = 0; c < 3; ++c)
+            ref_a_512.px[i + c] = static_cast<uint8_t>((std::min)(255, int(ref_a_512.px[i + c]) + 2));
+    }
+    const auto ref_a_256 = ref_a_512;
+    const auto ref_b_2048 = Signature(form_b_patch, { 100, 130, 185 }, true);
+
+    assert(AreSameTextureMips(ref_a_512, ref_a_2048));
+    assert(!AreSameTextureMips(ref_b_2048, ref_a_2048)); // differing patch must NEVER merge
+
+    // Same-format streaming mips collapse to their 2048px canonical parent; distinct form (even at
+    // lower resolution), co-occurring slot, equal-resolution texture, and different format do not.
+    const std::vector<uint32_t> vfmts{ 99, 99, 99, 99, 99, 98 };
+    const std::vector<uint32_t> dims{ 2048, 512, 256, 2048, 512, 512 };
+    const std::vector<PatchSig> refs{ ref_a_2048, ref_a_512, ref_a_256, ref_b_2048, ref_b_2048, ref_a_512 };
+    const auto no_cooccur = [](size_t, size_t) { return false; };
+    const auto dups = FindVisualMipDuplicates(vfmts, dims, refs, no_cooccur);
+    assert((dups == std::vector<int>{ -1, 0, 0, -1, 3, -1 }));
+
+    // Co-occurring lower-res texture must NOT collapse onto a simultaneously drawn higher-res slot
+    const auto dups_cooccur = FindVisualMipDuplicates(vfmts, dims, refs, [](size_t i, size_t j) {
+        return (i == 0 && j == 1) || (i == 1 && j == 0);
+    });
+    assert(dups_cooccur[1] == -1);
+    assert(dups_cooccur[2] == 0);
+
+    // Distinct form at 512px (ref_b) must NOT collapse onto 2048px Form A (ref_a)
+    const auto distinct_form_low = FindVisualMipDuplicates(
+        { 99, 99 }, { 2048, 512 }, { ref_a_2048, ref_b_2048 }, no_cooccur);
+    assert((distinct_form_low == std::vector<int>{ -1, -1 }));
+
+    // Equal resolution (2048px vs 2048px) must NOT collapse even with identical signatures
+    const auto equal_res = FindVisualMipDuplicates(
+        { 99, 99 }, { 2048, 2048 }, { ref_a_2048, ref_a_2048 }, no_cooccur);
+    assert((equal_res == std::vector<int>{ -1, -1 }));
+
+    // End-to-end TwinGroup regression: without deduplication, 2 unlinked mips of Form A steal both
+    // twins (0 and 1) and force Form B into the wrong twin on Phase 2 reuse. After collapsing lower
+    // mips via FindVisualMipDuplicates, Form A gets twin 0 and Form B cleanly gets twin 1.
+    const Rows raw_rows{
+        { Edge(0, .298), Edge(1, .273) }, // Form A 2048px
+        { Edge(0, .297), Edge(1, .273) }, // Form A 512px (duplicate mip)
+        { Edge(0, .234), Edge(1, .220) }, // Form B 2048px
+    };
+    const std::vector<PatchSig> raw_refs{ ref_a_2048, ref_a_512, ref_b_2048 };
+    const auto dup_idx = FindVisualMipDuplicates({ 99, 99, 99 }, { 2048, 512, 2048 }, raw_refs, no_cooccur);
+    assert((dup_idx == std::vector<int>{ -1, 0, -1 }));
+
+    Rows                  canon_rows;
+    std::vector<PatchSig> canon_refs;
+    std::vector<uint32_t> canon_dims;
+    for (size_t i = 0; i < raw_rows.size(); ++i) {
+        if (dup_idx[i] >= 0) continue;
+        canon_rows.push_back(raw_rows[i]);
+        canon_refs.push_back(raw_refs[i]);
+        canon_dims.push_back(2048);
+    }
+    const auto out = Solve(canon_rows, canon_dims, twins, {}, canon_refs);
+    assert((out.assigned == std::vector{ 0, 1 }));
 }
 
 static void SlotShaderKeySeparation()
@@ -352,6 +472,7 @@ int main(int argc, char* argv[])
     else if (scenario == "cutout") CutoutMaskClassifier();
     else if (scenario == "slotkey") SlotShaderKeySeparation();
     else if (scenario == "mipparent") VisualMipParentEquivalence();
+    else if (scenario == "mipdup") VisualMipDuplicateCollapse();
     else if (scenario == "reconcile") DirectSsimReconciliation();
     else return 1;
 }

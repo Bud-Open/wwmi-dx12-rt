@@ -1015,6 +1015,36 @@ bool RtTryGpuSkinDraw(reshade::api::command_list *list,uint32_t count,uint32_t i
     return RtSelectGpuSkinDraw(list,count,instances,first,base,first_instance).cancels_native();
 }
 
+#include "../textures/tex_struct_fallback_api.h"
+
+void ApplyNonRtStructTexFallback(
+    reshade::api::command_list* cmd_list,
+    int dm,
+    uint32_t comp_idx,
+    uint32_t rtv_count,
+    const std::vector<ShadowSlotOvr>& explicit_ps,
+    std::vector<NonRtStructFallbackSlot>& out_slots)
+{
+    out_slots.clear();
+    if (!cmd_list) return;
+    std::vector<ShadowSlotOvr>                          fb_ps = explicit_ps;
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> fb_textures;
+    std::vector<uint64_t>                               fb_owners;
+    std::vector<wwmi_struct_tex::FallbackResolvedSlot>  resolved;
+    wwmi_struct_tex::g_struct_fallback.Apply(cmd_list, dm, comp_idx, rtv_count,
+        /*program_hash*/ 0, /*hybrid*/ false, fb_ps, fb_textures, fb_owners, &resolved);
+    out_slots.reserve(resolved.size());
+    for (auto& r : resolved) {
+        if (!r.srv.ptr || !r.res) continue;
+        NonRtStructFallbackSlot s{};
+        s.param = r.param;
+        s.offset = r.offset;
+        s.srv = r.srv;
+        s.res = std::move(r.res);
+        out_slots.push_back(std::move(s));
+    }
+}
+
 void RtStopStructTexFallbackWorker(){
     wwmi_struct_tex::g_struct_fallback.Stop();
 }

@@ -358,7 +358,8 @@ ID3D11Resource* LoadDeferredTexture(const DeferredTexture& t)
             D3D11_USAGE_DEFAULT, t.bind_flags, 0, t.misc_flags, t.force_srgb,
             &res, nullptr, nullptr);
     }
-    if (FAILED(hr)) logger::write("PORT: failed to load custom texture resource %ls: 0x%08x", t.filename.c_str(), (unsigned)hr);
+    if (FAILED(hr)) logger::event("PORT: failed to load custom texture resource [%ls] %ls: 0x%08x",
+        t.fq_name.c_str(), t.filename.c_str(), (unsigned)hr);
     return SUCCEEDED(hr) ? res : nullptr;
 }
 

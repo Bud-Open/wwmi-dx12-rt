@@ -27,6 +27,7 @@ extern thread_local uint64_t wwmi_rt_section_token;
 #include "draw_inject.h"
 #include "../observation/wwmi_executed_draw.h"
 #include "../mods/wwmi_mod.h"
+#include "../textures/tex_struct_fallback_api.h"
 #include "../hooks/dxil_psv.h" // DxilSrvRegs -- A8-SKIP's PS texture count
 
 static RfxGlowState WithSectionRfxMaps(const RfxGlowState& g, int dm, int comp, uint32_t srv_gen0)
@@ -185,6 +186,58 @@ void SectionDrawIndexed(SectionDraw& sd, uint32_t c, uint32_t s2, uint32_t b2)
                 dm, wc ? (int)wc->index : -1);
     }
     const SectionPsStamps sect_ps = PlanSectionPsSlots(cmd_list, hk.srv_gen0, hk.this_gen, dm, wc ? (int)wc->index : -1);
+    std::vector<NonRtStructFallbackSlot> local_struct_fb;
+    bool                                 has_struct_fb = false;
+    {
+        wwmi_struct_tex::NonRtStructFallbackGateInput gate{};
+        gate.disable_tex = g_disable_tex;
+        gate.struct_fallback_enabled = g_tex_struct_fallback;
+        gate.is_full_shadow_pass = is_full_shadow_pass;
+        gate.rtv_count = draw_rt.rtv_count;
+        gate.has_component = (wc != nullptr);
+        gate.queries_ps_slots = (dm >= 0 && (size_t)dm < g_geomods.size()) ? g_geomods[dm].mod.queries_ps_slots : true;
+        gate.has_rfx_tex = (rfx_tex.d.ptr || rfx_tex.n.ptr || rfx_tex.l.ptr || rfx_tex.m.ptr);
+        if (wwmi_struct_tex::ShouldRunNonRtStructFallback(gate)) {
+            std::vector<ShadowSlotOvr>                 explicit_ps;
+            std::vector<wwmi_struct_tex::SlotIdentity> explicit_ids;
+            explicit_ps.reserve(sect_ps.slots.size());
+            explicit_ids.reserve(sect_ps.slots.size());
+            for (const auto& s : sect_ps.slots) {
+                explicit_ps.push_back(ShadowSlotOvr{ s.param, s.offset, s.src });
+                explicit_ids.push_back(wwmi_struct_tex::SlotIdentity{ s.param, s.offset });
+            }
+            const uint64_t cur_pso = CmdGfx(cmd_list).gfx_pso;
+            const uint64_t explicit_sig = wwmi_struct_tex::HashSlotIdentities(explicit_ids);
+            const std::vector<NonRtStructFallbackSlot>* src_slots = &local_struct_fb;
+            if (sd.struct_fb) {
+                if (!sd.struct_fb->valid || sd.struct_fb->pso != cur_pso || sd.struct_fb->explicit_sig != explicit_sig) {
+                    ApplyNonRtStructTexFallback(cmd_list, dm, wc->index, draw_rt.rtv_count, explicit_ps, sd.struct_fb->slots);
+                    sd.struct_fb->pso = cur_pso;
+                    sd.struct_fb->explicit_sig = explicit_sig;
+                    sd.struct_fb->valid = true;
+                }
+                src_slots = &sd.struct_fb->slots;
+            } else {
+                ApplyNonRtStructTexFallback(cmd_list, dm, wc->index, draw_rt.rtv_count, explicit_ps, local_struct_fb);
+            }
+            if (!src_slots->empty()) {
+                std::vector<wwmi_struct_tex::SlotIdentity> cand_ids;
+                cand_ids.reserve(src_slots->size());
+                for (const auto& s : *src_slots) cand_ids.push_back(wwmi_struct_tex::SlotIdentity{ s.param, s.offset });
+                const auto keep = wwmi_struct_tex::FilterStructFallbackAdditions(explicit_ids, cand_ids);
+                if (!keep.empty()) {
+                    std::vector<ShadowSlotOvr> fb_extra;
+                    fb_extra.reserve(keep.size());
+                    for (size_t idx : keep) {
+                        const auto& s = (*src_slots)[idx];
+                        fb_extra.push_back(ShadowSlotOvr{ s.param, s.offset, s.srv });
+                    }
+                    AddShadowExtraSlots(fb_extra.data(), (unsigned)fb_extra.size());
+                    has_struct_fb = true;
+                }
+            }
+        }
+    }
     sect_ps.QueueForShadow();
     if (!sect_ps.shared) sect_ps.StampInPlace();
     ID3D12PipelineState*    rfxp_pso = nullptr;
@@ -266,14 +319,19 @@ void SectionDrawIndexed(SectionDraw& sd, uint32_t c, uint32_t s2, uint32_t b2)
             ++g_rfx_patch_nobind;
         }
     }
-    if (sect_ps.shared && !tbind.applied) {
+    if (wwmi_struct_tex::ShouldBindNonRtShadowTable(sect_ps.shared, has_struct_fb, tbind.applied)) {
         tbind = ApplyDrawBindings(cmd_list, d3d12_cl, {}, /*guard_bindless*/ false);
         if (!tbind.applied) {
-            if (DiagOnce("PS-SLOT-SHARED-INPLACE", CompKey(dm, wc ? (int)wc->index : 0)))
-                logger::write("PS-SLOT-STAMP mod=%d comp=%d: no private table for this draw (RABBITFX-BAIL above) -- its "
-                              "ps-tN stamped in place over the earlier draw's",
+            if (wwmi_struct_tex::ShouldStampSectPsInPlaceOnShadowFail(sect_ps.shared)) {
+                if (DiagOnce("PS-SLOT-SHARED-INPLACE", CompKey(dm, wc ? (int)wc->index : 0)))
+                    logger::write("PS-SLOT-STAMP mod=%d comp=%d: no private table for this draw (RABBITFX-BAIL above) -- its "
+                                  "ps-tN stamped in place over the earlier draw's",
+                        dm, wc ? (int)wc->index : -1);
+                sect_ps.StampInPlace();
+            } else if (has_struct_fb && DiagOnce("NONRT-STRUCT-FB-NOBIND", CompKey(dm, wc ? (int)wc->index : 0))) {
+                logger::write("TEX-STRUCT-FB non-rt mod=%d comp=%d: shadow table bind unavailable -- skipping fallback without in-place stamp",
                     dm, wc ? (int)wc->index : -1);
-            sect_ps.StampInPlace();
+            }
         }
     }
     SetShadowExtraSlots(nullptr, 0); // RTFETCH's slots belonged to this draw's shadow bind only

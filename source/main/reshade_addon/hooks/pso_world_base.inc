@@ -600,8 +600,8 @@ static void RfxCacheStore(uint64_t ps_key, uint64_t src_hash, size_t src_size, c
     if (g_shader_cache_dir.empty()) return;
     CreateDirectoryW(g_shader_cache_dir.c_str(), nullptr);
     const std::wstring path = RfxCachePath(ps_key);
-    const std::wstring tmp = path + L".tmp";
-    const HANDLE       f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const std::wstring tmp = path + L".tmp." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(GetCurrentThreadId());
+    const HANDLE       f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return;
     const RfxCacheHdr h{ kRfxCacheMagic, WWMI_RFX_SRC_HASH, src_hash, (uint32_t)src_size, (uint32_t)p.code.size(),
         p.max_reg, p.has_glow ? 1u : 0u };
@@ -609,8 +609,10 @@ static void RfxCacheStore(uint64_t ps_key, uint64_t src_hash, size_t src_size, c
     bool              ok = WriteFile(f, &h, sizeof h, &wr, nullptr) && wr == sizeof h;
     if (ok && !p.code.empty()) ok = WriteFile(f, p.code.data(), (DWORD)p.code.size(), &wr, nullptr) && wr == p.code.size();
     CloseHandle(f);
-    if (!ok || !MoveFileExW(tmp.c_str(), path.c_str(), 0))
-        logger::write("RFXCACHE: uncommitted session cache retained for inspection");
+    if (!ok || !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp.c_str());
+        logger::write("RFXCACHE: failed to commit updated cache entry ps_key=%016llx", (unsigned long long)ps_key);
+    }
 }
 
 #ifdef WWMI_DEBUG

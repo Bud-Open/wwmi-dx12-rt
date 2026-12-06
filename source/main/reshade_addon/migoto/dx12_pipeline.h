@@ -23,6 +23,7 @@
 // ===========================================================================
 
 #include "tex_upload_policy.hpp"
+#include "../present/present_redraw_policy.hpp"
 #include <d3d11_1.h>
 #include <d3d12.h>
 #include <cstdint>
@@ -120,6 +121,25 @@ void               ArmPresentDrawProbe(int frames);
 bool               PresentDrawProbeArmed();
 void               PresentDrawProbeFrameDone();
 unsigned long long OwnListDrawsIssued();
+
+// Thread-local observer for EngineRedrawTick's command list. Counts GPU
+// commands recorded onto `cl` on the calling thread so empty redraw passes can
+// safely discard without touching PresentQueue.
+class ScopedCommandListActivityTracker {
+public:
+    explicit ScopedCommandListActivityTracker(ID3D12GraphicsCommandList* cl) noexcept;
+    ~ScopedCommandListActivityTracker() noexcept;
+    ScopedCommandListActivityTracker(const ScopedCommandListActivityTracker&) = delete;
+    ScopedCommandListActivityTracker& operator=(const ScopedCommandListActivityTracker&) = delete;
+
+    [[nodiscard]] wwmi::present_redraw_policy::RedrawActivity Snapshot() const noexcept;
+
+private:
+    ID3D12GraphicsCommandList*                 prev_cl_ = nullptr;
+    wwmi::present_redraw_policy::RedrawActivity prev_activity_{};
+};
+
+void NoteTrackedClear(ID3D12GraphicsCommandList* cl) noexcept;
 
 void SkCapArm(int dispatches);
 void SkCapArmFrames(int frames);

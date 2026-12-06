@@ -421,5 +421,7 @@ struct GpuWorkTotals {
 void GetGpuWorkTotals(GpuWorkTotals* out);
 void ReplayCounts(unsigned* top_replayed, unsigned* top_recorded, unsigned* top_plain,
     unsigned* sub_replayed, unsigned* sub_recorded, unsigned* sub_plain);
+void RequestReload();
+void ProcessPendingReload();
 
 } // namespace PortApi

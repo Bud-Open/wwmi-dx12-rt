@@ -3,10 +3,8 @@
 #include "rt_hybrid_rfx_material.hpp"
 #include "../mods/skeleton.h"
 #include "../../src/mod_loader.h"
+#include "present_reload.hpp"
 static bool GameKeyDown(int vk);
-void RtBeginCatalogReload() noexcept;
-void RtEndCatalogReload() noexcept;
-void RtResetGateCounts() noexcept;
 std::atomic<uint64_t> wwmi_rt_pack_frame_device{0};
 extern "C" __declspec(dllexport) std::uint32_t __cdecl WWMI_RtSetPackFrameDevice_v1(
     std::uint64_t native_device, std::uint32_t enable) noexcept
@@ -35,40 +33,8 @@ static bool RtPackDirectSwapchain(command_queue* queue,swapchain* sc) {
     auto* q=reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
     return q->GetDesc().Type==D3D12_COMMAND_LIST_TYPE_DIRECT;
 }
-static void RtWaitQueueIdle(ID3D12CommandQueue* q) noexcept {
-    if(!q || !g_d3d12_device) return;
-    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
-    if(FAILED(g_d3d12_device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)))) return;
-    if(FAILED(q->Signal(fence.Get(),1))) return;
-    if(fence->GetCompletedValue()<1) {
-        if(HANDLE ev=CreateEventW(nullptr,FALSE,FALSE,nullptr)) {
-            if(SUCCEEDED(fence->SetEventOnCompletion(1,ev)))
-                WaitForSingleObject(ev,2000);
-            CloseHandle(ev);
-        }
-    }
-}
-static void RtFlushAndClearModCatalog(command_queue* queue) {
-    auto* q12=reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
-    RtWaitQueueIdle(q12);
-    auto* exec_q=reinterpret_cast<ID3D12CommandQueue*>(const_cast<void*>(g_claim_exec_queue.load(std::memory_order_relaxed)));
-    if(exec_q && exec_q!=q12) RtWaitQueueIdle(exec_q);
-    ModLoader::Reload();
-    ModLoader::Tick();
-    g_geomods.clear();
-    g_ns_to_mod.clear();
-    g_merged_comps.clear();
-    g_first_to_comp.clear();
-    g_first_to_shared.clear();
-    g_ibhash_slot.clear();
-    g_mod_index_end.clear();
-    g_geom_loaded=false;
-    g_texovr_ready=false;
-    RtResetGateCounts();
-}
 namespace PortApi {
 bool RtPackConfigReady();
-void RequestReload();
 bool AliasEmptyBufferResource(const wchar_t* dst_fq, const wchar_t* src_fq);
 }
 extern bool WwmiIsHybridBaseSkinMode() noexcept;
@@ -151,22 +117,19 @@ static void RtAliasBaseSkinPositionTargets(unsigned gen) {
 static void RtPackWorldFrame(command_queue* queue,swapchain* sc,bool at_present) {
     std::lock_guard frame_lock(EngineFrameMutex());
     if(!RtPackDirectSwapchain(queue,sc))return;
-    static bool s_f10=false;
-    const bool f10=GameKeyDown(VK_F10);
-    const bool f10_edge=f10 && !s_f10;
-    s_f10=f10;
-    const bool ui_reload=g_reload_requested.exchange(false);
-    struct RtReloadGuard {
-        bool active=false;
-        void enter() noexcept { if(!active){ RtBeginCatalogReload(); active=true; } }
-        ~RtReloadGuard() { if(active) RtEndCatalogReload(); }
-    } reload_guard;
-    if(f10_edge || ui_reload) {
-        logger::probe("WWMI-LOAD phase=hot-reload-begin trigger=%s frame=%u existing_mods=%zu",
-            f10_edge?"VK_F10":"overlay",g_frame_id,g_geomods.size());
-        reload_guard.enter();
-        RtFlushAndClearModCatalog(queue);
+    wwmi::catalog_reload::CatalogReloadScope reload_guard(RtBeginCatalogReload, RtEndCatalogReload);
+    wwmi::catalog_reload::Trigger            reload_trig = wwmi::catalog_reload::Trigger::None;
+    const auto                               reload_t0 = std::chrono::steady_clock::now();
+    bool                                     did_reload = false;
+    if(wwmi::present_reload::TakeReloadRequest(&reload_trig)) {
+        logger::critical_event("WWMI-LOAD phase=hot-reload-begin mode=rt trigger=%s frame=%u existing_mods=%zu",
+            wwmi::catalog_reload::TriggerName(reload_trig),g_frame_id,g_geomods.size());
+        reload_guard.Enter();
+        wwmi::present_reload::FlushAndClearModCatalog(queue, /*unstamp_game_heaps*/ false);
+        ReloadAddonIniConfig();
         PortApi::RequestReload();
+        if (g_skip_engine_tick) PortApi::ProcessPendingReload();
+        did_reload = true;
     }
     RtVisibleFieldPresent();
     PortProbeTick(queue,sc);
@@ -182,10 +145,10 @@ static void RtPackWorldFrame(command_queue* queue,swapchain* sc,bool at_present)
         const unsigned gen=PortApi::LoadGeneration();
         if(prepared_generation!=gen) {
             if(!g_geomods.empty()) {
-                reload_guard.enter();
-                RtFlushAndClearModCatalog(queue);
+                reload_guard.Enter();
+                wwmi::present_reload::FlushAndClearModCatalog(queue, /*unstamp_game_heaps*/ false);
             }
-            logger::probe("WWMI-LOAD phase=config-ready generation=%u geometry_cached=%u existing_mods=%zu",
+            logger::probe("WWMI-LOAD phase=config-ready mode=rt generation=%u geometry_cached=%u existing_mods=%zu",
                 gen,unsigned(g_geom_loaded),g_geomods.size());
             if(g_geomods.empty()) g_geom_loaded=false;
             prepared_generation=gen;
@@ -195,6 +158,11 @@ static void RtPackWorldFrame(command_queue* queue,swapchain* sc,bool at_present)
         LoadGeometryMods();
         RtAliasBaseSkinPositionTargets(gen);
         WWMI_RtModPublish_v1();
+        if(did_reload) {
+            logger::critical_event("WWMI-LOAD phase=hot-reload-done mode=rt trigger=%s gen=%u mods=%zu comps=%zu ms=%.1f",
+                wwmi::catalog_reload::TriggerName(reload_trig), gen, g_geomods.size(), g_merged_comps.size(),
+                logger::ms_since(reload_t0));
+        }
     }
     DrainTexReadback();
     IbHash::DrainQueue();

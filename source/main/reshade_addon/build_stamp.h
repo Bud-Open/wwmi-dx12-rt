@@ -3,4 +3,6 @@
 #define WWMI_VERSION "2026.10.4"
 #define WWMI_BUILD_SHA "ec837ef+unofficial-observation"
 #define WWMI_VERSION_NUM 2026,10,4,0
-#define WWMI_RFX_SRC_HASH 0x4862CAB9u
+#ifndef WWMI_RFX_SRC_HASH
+#define WWMI_RFX_SRC_HASH 0x4862CABAu
+#endif

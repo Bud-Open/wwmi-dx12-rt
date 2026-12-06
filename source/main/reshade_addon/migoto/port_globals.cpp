@@ -91,7 +91,7 @@ void LogOverlay(LogLevel level, char* fmt, ...)
     for (int i = (int)strnlen(buf, sizeof(buf)) - 1; i >= 0 && (buf[i] == '\n' || buf[i] == '\r'); --i)
         buf[i] = '\0';
     if (level == LOG_DIRE || level == LOG_WARNING || level == LOG_WARNING_MONOSPACE)
-        logger::write("migoto: %s", buf);
+        logger::event("migoto: %s", buf);
     else
         logger::info("migoto: %s", buf);
 }
@@ -106,7 +106,7 @@ void LogOverlayW(LogLevel level, wchar_t* fmt, ...)
     for (int i = (int)wcsnlen(wbuf, _countof(wbuf)) - 1; i >= 0 && (wbuf[i] == L'\n' || wbuf[i] == L'\r'); --i)
         wbuf[i] = L'\0';
     if (level == LOG_DIRE || level == LOG_WARNING || level == LOG_WARNING_MONOSPACE)
-        logger::write("migoto: %S", wbuf);
+        logger::event("migoto: %S", wbuf);
     else
         logger::info("migoto: %S", wbuf);
 }

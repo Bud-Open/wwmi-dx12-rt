@@ -18,6 +18,7 @@
 #include "u1_isolation.h"
 #include "../instrumentation/tex_timing.h"
 #include "dx12_wrap.h"
+#include "dxc_custom_shader.h"
 #include "dx12_context.h"
 #include "mod_ui_shield.h"
 #include "port_api.h"
@@ -411,12 +412,36 @@ uint64_t ListRecording(ID3D12GraphicsCommandList* cl)
     return it == g_list_recording.end() ? 0 : it->second;
 }
 
+thread_local ID3D12GraphicsCommandList*                 t_tracked_cl = nullptr;
+thread_local wwmi::present_redraw_policy::RedrawActivity t_tracked_activity{};
+
+inline void NoteTrackedDraw(ID3D12GraphicsCommandList* cl) noexcept
+{
+    if (t_tracked_cl && t_tracked_cl == cl) ++t_tracked_activity.draws;
+}
+
+inline void NoteTrackedDispatch(ID3D12GraphicsCommandList* cl) noexcept
+{
+    if (t_tracked_cl && t_tracked_cl == cl) ++t_tracked_activity.dispatches;
+}
+
+inline void NoteTrackedUpload(ID3D12GraphicsCommandList* cl) noexcept
+{
+    if (t_tracked_cl && t_tracked_cl == cl) ++t_tracked_activity.uploads;
+}
+
+inline void NoteTrackedBarrier(ID3D12GraphicsCommandList* cl) noexcept
+{
+    if (t_tracked_cl && t_tracked_cl == cl) ++t_tracked_activity.barriers;
+}
+
 void UavBarrier(ID3D12GraphicsCommandList* cl, ID3D12Resource* res)
 {
     D3D12_RESOURCE_BARRIER ub{};
     ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     ub.UAV.pResource = res;
     cl->ResourceBarrier(1, &ub);
+    NoteTrackedBarrier(cl);
     ProfGpuWork(PGW_UavBarrier, 0);
     RemovalPin::Ours(cl, "port-uav-barrier");
 }
@@ -469,6 +494,7 @@ public:
             ProfGpuWork(PGW_UavBarrier, 0);
         }
         cl->ResourceBarrier((UINT)ub.size(), ub.data());
+        NoteTrackedBarrier(cl);
         RemovalPin::Ours(cl, "port-uav-barrier");
     }
 
@@ -522,6 +548,7 @@ struct ListBufChange {
             return false;
         }
         TransitionBarrier(cl, res, was, now);
+        NoteTrackedBarrier(cl);
         ProfGpuWork(PGW_Barrier, 0);
         RemovalPin::Ours(cl, "port-transition");
         return true;
@@ -562,6 +589,7 @@ bool StateBarrier(ID3D12GraphicsCommandList* cl, WrapResource* r, D3D12_RESOURCE
     if (HostHeap(r)) return false;
 
     TransitionBarrier(cl, r->dx12, r->state, to);
+    NoteTrackedBarrier(cl);
     ProfGpuWork(PGW_Barrier, 0);
     RemovalPin::Ours(cl, "port-transition");
     r->state = to;
@@ -1401,6 +1429,7 @@ void FlushPendingUploads(ID3D12GraphicsCommandList* cl, bool allow_detached_worl
 
     std::vector<DetachedRecordedItem> recorded_detached;
     std::vector<ID3D11Resource*>      inline_dst_releases;
+    NoteTrackedUpload(cl);
     GpuBracket                        _gt(cl, GT_UploadFlush);
     for (PendingUpload& u : todo) {
         WrapResource* wr = AsWrapResource(u.dst);
@@ -1842,11 +1871,22 @@ bool ReflectShader(ShaderCode& sc)
     if (sc.code.empty()) return false;
 
     ID3D12ShaderReflection* refl = nullptr;
-    HRESULT                 hr = D3DReflect(sc.code.data(), sc.code.size(), IID_PPV_ARGS(&refl));
+    HRESULT                 hr = E_FAIL;
+    const bool              is_dxil = IsDxilContainer(sc.code.data(), sc.code.size());
+    if (is_dxil) {
+        if (ReflectDxilShader(sc.code.data(), sc.code.size(), &refl))
+            hr = S_OK;
+    } else {
+        hr = D3DReflect(sc.code.data(), sc.code.size(), IID_PPV_ARGS(&refl));
+        if (FAILED(hr) || !refl) {
+            if (ReflectDxilShader(sc.code.data(), sc.code.size(), &refl))
+                hr = S_OK;
+        }
+    }
     if (FAILED(hr) || !refl) {
-        logger::write("PORT: D3DReflect FAILED for %c shader (%zu bytes) hr=%08lX -- root signature "
+        logger::write("PORT: %s FAILED for %c shader (%zu bytes) hr=%08lX -- root signature "
                       "cannot be derived",
-            sc.stage, sc.code.size(), (unsigned long)hr);
+            is_dxil ? "DXIL reflect" : "D3DReflect", sc.stage, sc.code.size(), (unsigned long)hr);
         return false;
     }
     D3D12_SHADER_DESC sd{};
@@ -2322,6 +2362,30 @@ unsigned long long                     OwnListDrawsIssued()
 {
     return g_own_list_draws.load(std::memory_order_relaxed);
 }
+
+ScopedCommandListActivityTracker::ScopedCommandListActivityTracker(ID3D12GraphicsCommandList* cl) noexcept
+    : prev_cl_(t_tracked_cl)
+    , prev_activity_(t_tracked_activity)
+{
+    t_tracked_cl = cl;
+    t_tracked_activity = {};
+}
+
+ScopedCommandListActivityTracker::~ScopedCommandListActivityTracker() noexcept
+{
+    t_tracked_cl = prev_cl_;
+    t_tracked_activity = prev_activity_;
+}
+
+wwmi::present_redraw_policy::RedrawActivity ScopedCommandListActivityTracker::Snapshot() const noexcept
+{
+    return t_tracked_activity;
+}
+
+void NoteTrackedClear(ID3D12GraphicsCommandList* cl) noexcept
+{
+    if (t_tracked_cl && t_tracked_cl == cl) ++t_tracked_activity.clears;
+}
 void ArmPresentDrawProbe(int frames)
 {
     g_present_draw_probe.store(frames);
@@ -2655,6 +2719,7 @@ bool IssueDraw(bool indexed, UINT count, UINT start, INT base_vertex,
     g_gpu_timer.End(b.cl, gt);
     if (b.own_list) {
         g_own_list_draws.fetch_add(1, std::memory_order_relaxed);
+        NoteTrackedDraw(b.cl);
         const bool vs_iniparams = std::any_of(rse->binds.begin(), rse->binds.end(),
             [](const RootBind& rb) { return rb.stage == 'v' && rb.kind == 't' && rb.reg == 120; });
         if (!indexed && b.back_buffer && probe_rt0 == b.back_buffer && probe_vp_mode == 1 && vs_iniparams &&
@@ -2842,6 +2907,7 @@ bool IssueDispatch(UINT x, UINT y, UINT z)
         SkCapBeforeDispatch(b.device, b.cl, x, y, z);
         const int   gt = g_gpu_timer.Begin(b.cl, b.own_list ? GT_PresentDispatch : GT_IssueDispatch);
         void* const hp = HotPath::GpuBracketBegin(b.cl, b.own_list ? GT_PresentDispatch : GT_IssueDispatch);
+        NoteTrackedDispatch(b.cl);
         if (n <= 3) {
             logger::write("DISPATCH-PRE  cs=%p groups=%u,%u,%u (run %d)", key, x, y, z, n);
             wwmi::producer::NativeDispatch(b.cl, x, y, z, 2101,

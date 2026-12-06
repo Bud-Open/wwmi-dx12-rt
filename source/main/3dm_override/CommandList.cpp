@@ -6,6 +6,7 @@
 #include "u1_isolation.h"
 #include "rt_author_position_origin.hpp"
 #include "mod_ui_shield.h"
+#include "dxc_custom_shader.h"
 
 #include <DDSTextureLoader.h>
 #include <algorithm>
@@ -2636,18 +2637,22 @@ bool CustomShader::compile(char type, wchar_t *filename, const wstring *wname, c
 		goto err;
 	}
 
-	// Currently always using shader model 5, could allow this to be
-	// overridden in the future:
+	// Currently always using shader model 5 for D3DCompile, or SM 6.0 (-HV 2018) via DXC
+	// when running under Wine/Proton (where built-in vkd3d-shader d3dcompiler_47 has
+	// severe miscompilation and missing SM5 intrinsic bugs) or as a D3DCompile fallback.
 	_snprintf_s(shaderModel, 7, 7, "%cs_5_0", type);
+	const bool prefer_dxc = MigotoPort::PreferDxcForCustomShaders();
 
-	// XXX: If we allow the compilation to be customised further (e.g. with
-	// addition preprocessor defines), make the cache filename unique for
-	// each possible combination
-	wchar_t *ext = wcsrchr(wpath, L'.');
-	if (ext > wcsrchr(wpath, L'\\'))
-		swprintf_s(cache_path, MAX_PATH, L"%.*s.%S.%x.bin", (int)(ext - wpath), wpath, shaderModel, (UINT)compile_flags);
-	else
-		swprintf_s(cache_path, MAX_PATH, L"%s.%S.%x.bin", wpath, shaderModel, (UINT)compile_flags);
+	auto format_cache_path = [&](bool use_dxc, wchar_t out[MAX_PATH]) {
+		const std::string tag = MigotoPort::CustomShaderCacheTag(type, use_dxc);
+		wchar_t *ext = wcsrchr(wpath, L'.');
+		if (ext > wcsrchr(wpath, L'\\'))
+			swprintf_s(out, MAX_PATH, L"%.*s.%S.%x.bin", (int)(ext - wpath), wpath, tag.c_str(), (UINT)compile_flags);
+		else
+			swprintf_s(out, MAX_PATH, L"%s.%S.%x.bin", wpath, tag.c_str(), (UINT)compile_flags);
+	};
+
+	format_cache_path(prefer_dxc, cache_path);
 
 	GetFileTime(f, NULL, NULL, &timestamp);
 	if (load_cached_shader(timestamp, cache_path, ppBytecode)) {
@@ -2676,23 +2681,78 @@ bool CustomShader::compile(char type, wchar_t *filename, const wstring *wname, c
 	wcstombs(apath, wpath, MAX_PATH);
 	{
 		MigotoIncludeHandler include_handler(apath);
-		hr = D3DCompile(srcData.data(), srcDataSize, apath, macros,
-			G->recursive_include == -1 ? D3D_COMPILE_STANDARD_FILE_INCLUDE : &include_handler,
-			"main", shaderModel, (UINT)compile_flags, 0, ppBytecode, &pErrorMsgs);
-	}
+		ID3DInclude *d3d_inc = (G->recursive_include == -1) ? NULL : &include_handler;
+		std::string dxc_err;
+		bool compiled = false;
+		bool used_dxc = prefer_dxc;
+		hr = E_FAIL;
 
-	if (pErrorMsgs) {
-		LPVOID errMsg = pErrorMsgs->GetBufferPointer();
-		SIZE_T errSize = pErrorMsgs->GetBufferSize();
-		LogInfo("--------------------------------------------- BEGIN ---------------------------------------------\n");
-		LogOverlay(LOG_NOTICE, "%*s\n", errSize, errMsg);
-		LogInfo("---------------------------------------------- END ----------------------------------------------\n");
-		pErrorMsgs->Release();
-	}
+		auto try_dxc = [&]() -> bool {
+			dxc_err.clear();
+			return MigotoPort::CompileCustomShaderWithDxc(
+				srcData.data(), srcDataSize, wpath, type, macros,
+				(UINT)compile_flags, d3d_inc, ppBytecode, &dxc_err);
+		};
 
-	if (FAILED(hr)) {
-		LogOverlayW(LOG_WARNING, L"Error compiling custom shader %ls\n", wpath);
-		goto err;
+		auto try_fxc = [&]() -> bool {
+			if (pErrorMsgs) {
+				pErrorMsgs->Release();
+				pErrorMsgs = NULL;
+			}
+			hr = D3DCompile(srcData.data(), srcDataSize, apath, macros,
+				G->recursive_include == -1 ? D3D_COMPILE_STANDARD_FILE_INCLUDE : &include_handler,
+				"main", shaderModel, (UINT)compile_flags, 0, ppBytecode, &pErrorMsgs);
+			return SUCCEEDED(hr);
+		};
+
+		if (prefer_dxc) {
+			if (try_dxc()) {
+				compiled = true;
+				used_dxc = true;
+				if (!dxc_err.empty())
+					LogInfo("    DXC warnings for %S:\n%s\n", wpath, dxc_err.c_str());
+			} else {
+				LogInfo("    DXC compile failed for %S, falling back to D3DCompile:\n%s\n",
+					wpath, dxc_err.c_str());
+				if (try_fxc()) {
+					compiled = true;
+					used_dxc = false;
+				}
+			}
+		} else {
+			if (try_fxc()) {
+				compiled = true;
+				used_dxc = false;
+			} else if (MigotoPort::IsCustomShaderDxcAvailable() && try_dxc()) {
+				compiled = true;
+				used_dxc = true;
+				LogInfo("    D3DCompile failed for %S; compiled via DXC -HV 2018 fallback\n", wpath);
+			}
+		}
+
+		if (pErrorMsgs) {
+			LPVOID errMsg = pErrorMsgs->GetBufferPointer();
+			SIZE_T errSize = pErrorMsgs->GetBufferSize();
+			LogInfo("--------------------------------------------- BEGIN ---------------------------------------------\n");
+			if (!compiled)
+				LogOverlay(LOG_WARNING, "%*s\n", errSize, errMsg);
+			else
+				LogInfo("%*s\n", errSize, errMsg);
+			LogInfo("---------------------------------------------- END ----------------------------------------------\n");
+			pErrorMsgs->Release();
+			pErrorMsgs = NULL;
+		}
+
+		if (!compiled) {
+			if (!dxc_err.empty()) {
+				LogOverlay(LOG_WARNING, "%s\n", dxc_err.c_str());
+			}
+			LogOverlayW(LOG_WARNING, L"Error compiling custom shader %ls\n", wpath);
+			goto err;
+		}
+
+		if (used_dxc != prefer_dxc)
+			format_cache_path(used_dxc, cache_path);
 	}
 
 	if (G->CACHE_SHADERS) {

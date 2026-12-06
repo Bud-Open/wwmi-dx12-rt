@@ -25,18 +25,16 @@ def final_close(path, inode):
             st = os.fstat(f.fileno())
             if ident(st) != inode:
                 return False
-            header = f.read(3)
             f.seek(max(0, st.st_size - 2048))
             tail = f.read(2048)
     except FileNotFoundError:
         return False
-    if header == b'\x00TP':
-        tail = tail.translate(TP)
-    elif header == b'\xef\xbb\xbf' and not FINAL.search(tail):
-        # 3.8 keeps a plain UTF-8 BOM before the TP-transformed body.
-        # Plain BOM logs still use their original strict terminal match.
-        tail = tail.translate(TP)
-    return bool(FINAL.search(tail))
+    # Rotated UE/Kuro logs re-XOR the 3-byte magic header across rotations
+    # (00 54 50 -> a5 f1 f5 -> 4a 1e 1a, or UTF-8 BOM ef bb bf) while the body
+    # remains single-pass TP-encoded (or plaintext). Because FINAL is a strict
+    # EOF-anchored regex and TP is a 1-to-1 byte bijection, testing raw and
+    # TP-decoded tails directly handles every rotation without false positives.
+    return bool(FINAL.search(tail) or FINAL.search(tail.translate(TP)))
 
 def descendant(pid, parent):
     while pid > 1:
@@ -83,6 +81,7 @@ def watch(parent, game, log, events):
     poll = select.poll()
     poll.register(os.pidfd_open(parent), select.POLLIN)
     target = bound = None
+    bound_mtime_ns = 0
     while not poll.poll(int(POLL_SECONDS*1000)):
         if target is None:
             target = find_client(parent, game)
@@ -91,14 +90,24 @@ def watch(parent, game, log, events):
             process, pidfd = target
             poll.register(pidfd, select.POLLIN)
         try:
-            inode = ident(log.stat())
+            st = log.stat()
+            inode = ident(st)
         except FileNotFoundError:
             continue
         if bound != inode:
-            # Prove the writer. A stale terminal log or a log rotation is not exit.
-            if not was_writer(process, inode) or final_close(log, inode):
+            # Prove the writer on initial bind so a stale terminal log from an
+            # earlier run is ignored. After a live log has already been bound,
+            # also accept a freshly rotated log that closed between polls.
+            if was_writer(process, inode):
+                if final_close(log, inode):
+                    continue
+                bound = inode
+                bound_mtime_ns = st.st_mtime_ns
+            elif bound is not None and st.st_mtime_ns >= bound_mtime_ns and final_close(log, inode):
+                bound = inode
+                bound_mtime_ns = st.st_mtime_ns
+            else:
                 continue
-            bound = inode
         if not final_close(log, bound):
             continue
         if poll.poll(int(GRACE_SECONDS*1000)):

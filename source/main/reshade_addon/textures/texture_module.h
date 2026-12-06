@@ -146,6 +146,8 @@ void        TexSnapshotsMove(const std::unordered_map<int, int>& index_to); // s
 void        TexRetryMissed(const char* why, bool quiet_if_none = false);
 // Holds a resource for the next TexRetryMissed: one of its slots was given back to the game.
 void TexHoldForRetry(uint64_t res);
+// Records a texture SRV slot written while non-RT A1/F6 is disabled so re-enabling can restamp it.
+void NoteDisabledTextureSlot(uint64_t heap_handle, uint32_t slot, uint64_t res);
 // A mod switched itself off: its stamped slots in CPU-only heaps get the game's descriptor back and are held.
 void                         TexUnstampSwitchedOff(const wchar_t* ns);
 void                         TexSwapsSwitched(bool were_live);

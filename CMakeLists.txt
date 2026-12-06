@@ -150,6 +150,7 @@ if(WIN32 AND WWMI_BUILD_RUNTIME
         "${_STAGED_WWMI}/reshade_addon/migoto/dx12_device.cpp"
         "${_STAGED_WWMI}/reshade_addon/migoto/dx12_device_impl.cpp"
         "${_STAGED_WWMI}/reshade_addon/migoto/dx12_wrap.cpp"
+        "${_STAGED_WWMI}/reshade_addon/migoto/dxc_custom_shader.cpp"
         "${_STAGED_WWMI}/reshade_addon/migoto/dx12_pipeline.cpp"
         "${_STAGED_WWMI}/reshade_addon/migoto/dx12_skcap.cpp"
         "${_STAGED_WWMI}/reshade_addon/migoto/mod_ui_shield.cpp"
@@ -305,9 +306,16 @@ if(WIN32 AND WWMI_BUILD_RUNTIME
         CXX_STANDARD 20
         CXX_STANDARD_REQUIRED ON
     )
+    file(SHA256 "${_STAGED_WWMI}/reshade_addon/rabbitfx/rfx_dxil.cpp" _WWMI_RFX_SHA_DXIL)
+    file(SHA256 "${_STAGED_WWMI}/reshade_addon/rabbitfx/rfx_decensor_policy.hpp" _WWMI_RFX_SHA_POLICY)
+    file(SHA256 "${_STAGED_WWMI}/reshade_addon/rfx_glow_ir.inc" _WWMI_RFX_SHA_GLOW)
+    string(SHA256 _WWMI_RFX_SHA_COMBINED "${_WWMI_RFX_SHA_DXIL}:${_WWMI_RFX_SHA_POLICY}:${_WWMI_RFX_SHA_GLOW}")
+    string(SUBSTRING "${_WWMI_RFX_SHA_COMBINED}" 0 8 _WWMI_RFX_SRC_HASH_HEX)
+
     target_compile_definitions(wwmi_dx12 PRIVATE
         IMGUI_DISABLE_INCLUDE_IMCONFIG_H
         WWMI_RESEARCH_PRESERVE_GAME_SETTINGS=1
+        WWMI_RFX_SRC_HASH=0x${_WWMI_RFX_SRC_HASH_HEX}u
     )
     target_include_directories(wwmi_dx12 PRIVATE
         "${_SHARED_INC}"

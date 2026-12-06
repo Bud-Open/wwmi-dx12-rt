@@ -1000,4 +1000,10 @@ void RequestReload() {
     G->gWipeUserConfig = false;
     G->gReloadConfigPending = true;
 }
+void ProcessPendingReload() {
+    std::lock_guard<std::recursive_mutex> lock(EngineLock());
+    if (!g_loaded || !G->gReloadConfigPending) return;
+    FrameDriverConfig();
+    RunConstantsOnce();
+}
 }

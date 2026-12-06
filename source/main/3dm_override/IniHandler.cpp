@@ -583,14 +583,14 @@ struct IniIoLoad {
 
 	IniIoLoad() {
 		current_ini_io = this;
-		logger::probe("WWMI-INI phase=load-start parse_generation=%u", generation);
+		logger::event("WWMI-INI phase=load-start parse_generation=%u", generation);
 	}
 	~IniIoLoad() {
 		current_ini_io = previous;
 		unsigned dropped[kinds] = {};
 		for (size_t n = 0; n < kinds; ++n)
 			if (seen[n] > limits[n]) dropped[n] = seen[n] - limits[n];
-		logger::probe("WWMI-INI phase=load-end parse_generation=%u "
+		logger::event("WWMI-INI phase=load-end parse_generation=%u "
 			"seen_query=%u seen_root_entry=%u seen_entry=%u seen_file=%u seen_skip=%u seen_error=%u "
 			"dropped_query=%u dropped_root_entry=%u dropped_entry=%u dropped_file=%u dropped_skip=%u dropped_error=%u",
 			generation, seen[0], seen[1], seen[2], seen[3], seen[4], seen[5],
@@ -755,7 +755,7 @@ static void ParseNamespacedIniFile(const wchar_t *ini, const wstring *ini_namesp
 		unsigned long dos_error = 0;
 		_get_doserrno(&dos_error);
 		if (IniIoRecord(IniIoKind::error))
-			logger::probe("WWMI-INI phase=file parse_generation=%u path='%s' opened=0 stop=open-error errno=%d doserrno=%lu",
+			logger::event("WWMI-INI phase=file parse_generation=%u path='%s' opened=0 stop=open-error errno=%d doserrno=%lu",
 				current_ini_io->generation, IniIoName(ini).c_str(), crt_error, dos_error);
 		LogOverlay(LOG_WARNING, "  Error opening %S\n", ini);
 		return;
@@ -786,16 +786,25 @@ static void ParseNamespacedIniFile(const wchar_t *ini, const wstring *ini_namesp
 			kind = IniIoKind::file;
 			reason = condition ? "preamble-condition" : "eof";
 		}
-		if (IniIoRecord(kind))
-			logger::probe("WWMI-INI phase=file parse_generation=%u path='%s' opened=1 stop=%s "
-				"crt_eof=%d crt_error=%d stream_eof=%d stream_bad=%d utf8_error=%d utf8_pending=%d "
-				"sections_before=%zu sections_after=%zu",
-				current_ini_io->generation, IniIoName(ini).c_str(), reason,
-				crt_eof, crt_error, f.eof(), f.bad(), facet->error, facet->pending,
-				sections_before, ini_sections.size());
+		if (IniIoRecord(kind)) {
+			if (kind == IniIoKind::error)
+				logger::event("WWMI-INI phase=file parse_generation=%u path='%s' opened=1 stop=%s "
+					"crt_eof=%d crt_error=%d stream_eof=%d stream_bad=%d utf8_error=%d utf8_pending=%d "
+					"sections_before=%zu sections_after=%zu",
+					current_ini_io->generation, IniIoName(ini).c_str(), reason,
+					crt_eof, crt_error, f.eof(), f.bad(), facet->error, facet->pending,
+					sections_before, ini_sections.size());
+			else
+				logger::info("WWMI-INI phase=file parse_generation=%u path='%s' opened=1 stop=%s "
+					"crt_eof=%d crt_error=%d stream_eof=%d stream_bad=%d utf8_error=%d utf8_pending=%d "
+					"sections_before=%zu sections_after=%zu",
+					current_ini_io->generation, IniIoName(ini).c_str(), reason,
+					crt_eof, crt_error, f.eof(), f.bad(), facet->error, facet->pending,
+					sections_before, ini_sections.size());
+		}
 	} catch (...) {
 		if (IniIoRecord(IniIoKind::error))
-			logger::probe("WWMI-INI phase=file parse_generation=%u path='%s' opened=1 stop=exception "
+			logger::event("WWMI-INI phase=file parse_generation=%u path='%s' opened=1 stop=exception "
 				"sections_before=%zu sections_after=%zu",
 				current_ini_io->generation, IniIoName(ini).c_str(), sections_before, ini_sections.size());
 		throw;
@@ -928,7 +937,7 @@ static void ParseIniFilesRecursive(wchar_t *migoto_path, const wstring &rel_path
 	search_path = wstring(migoto_path) + rel_path + L"\\*";
 	LogInfo("    Searching \"%S\"\n", search_path.c_str());
 	if (IniIoRecord(IniIoKind::query))
-		logger::probe("WWMI-INI phase=query-start parse_generation=%u depth=%u query='%s'",
+		logger::info("WWMI-INI phase=query-start parse_generation=%u depth=%u query='%s'",
 			current_ini_io->generation, depth, IniIoName(search_path.c_str()).c_str());
 
 	// We want to make sure the order will be consistent in case of any
@@ -940,7 +949,7 @@ static void ParseIniFilesRecursive(wchar_t *migoto_path, const wstring &rel_path
 	if (hFind == INVALID_HANDLE_VALUE) {
 		const DWORD error = GetLastError();
 		if (IniIoRecord(IniIoKind::error))
-			logger::probe("WWMI-INI phase=query-end parse_generation=%u depth=%u query='%s' stop=first-error win32=%lu",
+			logger::event("WWMI-INI phase=query-end parse_generation=%u depth=%u query='%s' stop=first-error win32=%lu",
 				current_ini_io->generation, depth, IniIoName(search_path.c_str()).c_str(), error);
 		LogInfo("    Recursive include path \"%S\" not found\n", search_path.c_str());
 		return;
@@ -954,7 +963,7 @@ static void ParseIniFilesRecursive(wchar_t *migoto_path, const wstring &rel_path
 		if (!dot) {
 			++entries;
 			if (IniIoRecord(depth == 0 ? IniIoKind::root_entry : IniIoKind::entry))
-				logger::probe("WWMI-INI phase=entry parse_generation=%u depth=%u dir='%s' attributes=0x%08lx name='%s'",
+				logger::info("WWMI-INI phase=entry parse_generation=%u depth=%u dir='%s' attributes=0x%08lx name='%s'",
 					current_ini_io->generation, depth, IniIoName(rel_path.c_str()).c_str(),
 					find_data.dwFileAttributes, IniIoName(name).c_str());
 		}
@@ -962,7 +971,7 @@ static void ParseIniFilesRecursive(wchar_t *migoto_path, const wstring &rel_path
 		if (const size_t rule = matched_globbing_rule(find_data.cFileName, exclude)) {
 			++excluded;
 			if (IniIoRecord(IniIoKind::skip))
-				logger::probe("WWMI-INI phase=skip parse_generation=%u dir='%s' name='%s' reason=exclude-recursive compiled_rule=%zu",
+				logger::info("WWMI-INI phase=skip parse_generation=%u dir='%s' name='%s' reason=exclude-recursive compiled_rule=%zu",
 					current_ini_io->generation, IniIoName(rel_path.c_str()).c_str(), IniIoName(name).c_str(), rule);
 			LogInfo("    Excluding \"%S\"\n", name);
 			continue;
@@ -984,7 +993,7 @@ static void ParseIniFilesRecursive(wchar_t *migoto_path, const wstring &rel_path
 		if (!inserted) {
 			++duplicates;
 			if (IniIoRecord(IniIoKind::skip))
-				logger::probe("WWMI-INI phase=skip parse_generation=%u dir='%s' name='%s' reason=case-insensitive-duplicate",
+				logger::info("WWMI-INI phase=skip parse_generation=%u dir='%s' name='%s' reason=case-insensitive-duplicate",
 					current_ini_io->generation, IniIoName(rel_path.c_str()).c_str(), IniIoName(name).c_str());
 		}
 	} while (FindNextFile(hFind, &find_data));
@@ -992,12 +1001,20 @@ static void ParseIniFilesRecursive(wchar_t *migoto_path, const wstring &rel_path
 	const DWORD error = GetLastError();
 	FindClose(hFind);
 	const bool exhausted = error == ERROR_NO_MORE_FILES;
-	if (IniIoRecord(exhausted ? IniIoKind::query : IniIoKind::error))
-		logger::probe("WWMI-INI phase=query-end parse_generation=%u depth=%u query='%s' "
-			"stop=%s win32=%lu entries=%u dirs=%zu inis=%zu excluded=%u ignored_non_ini=%u duplicates=%u",
-			current_ini_io->generation, depth, IniIoName(search_path.c_str()).c_str(),
-			exhausted ? "exhausted" : "next-error", error, entries, directories.size(), ini_files.size(),
-			excluded, ignored, duplicates);
+	if (IniIoRecord(exhausted ? IniIoKind::query : IniIoKind::error)) {
+		if (exhausted)
+			logger::info("WWMI-INI phase=query-end parse_generation=%u depth=%u query='%s' "
+				"stop=exhausted win32=%lu entries=%u dirs=%zu inis=%zu excluded=%u ignored_non_ini=%u duplicates=%u",
+				current_ini_io->generation, depth, IniIoName(search_path.c_str()).c_str(),
+				error, entries, directories.size(), ini_files.size(),
+				excluded, ignored, duplicates);
+		else
+			logger::event("WWMI-INI phase=query-end parse_generation=%u depth=%u query='%s' "
+				"stop=next-error win32=%lu entries=%u dirs=%zu inis=%zu excluded=%u ignored_non_ini=%u duplicates=%u",
+				current_ini_io->generation, depth, IniIoName(search_path.c_str()).c_str(),
+				error, entries, directories.size(), ini_files.size(),
+				excluded, ignored, duplicates);
+	}
 
 	for (wstring i: ini_files) {
 		ini_namespace = rel_path + wstring(L"\\") + i;
