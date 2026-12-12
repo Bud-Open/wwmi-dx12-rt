@@ -6,138 +6,69 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%2F%20SteamOS-informational)](#quick-start--uninstall)
 [![Graphics API](https://img.shields.io/badge/API-DirectX%2012%20%2B%20DXR-success)](#texture-pack--graphics-settings-compatibility)
 
-An open-source WWMI runtime and cross-platform external mounting toolchain for *Wuthering Waves* on **native DirectX 12 + hardware Ray Tracing (DXR) + DLSS Frame Generation + 4K UHD (`-krqlv=uhd`)**.
+An open-source WWMI-compatible DX12 runtime and installer for *Wuthering Waves*, built on [wwmi-dx12](https://github.com/lekarsenten/wwmi-dx12) and [ReShade](https://github.com/crosire/reshade). It loads supported WWMI character mods with hardware ray tracing off or on. **DX12 is required; ray tracing, frame generation and UHD are optional.** The project ships runtime components and setup tools, not game assets or character mods.
 
-Built on [`lekarsenten/wwmi-dx12`](https://github.com/lekarsenten/wwmi-dx12) (`GPL-3.0`) and [`crosire/reshade`](https://github.com/crosire/reshade) (`BSD-3-Clause`), this project adds a **hardware Ray Tracing consumer backend (`zz_wwmi_rt_pack`), a Route 3 structural + visual UHD texture matcher, deterministic sorted add-on loading, and a 2-file external mount architecture**.
-
-> **Note**: This repository provides the runtime, ray-tracing consumer, and installers only. It does **not** include game files or character skin mods.
-
----
+Current release: [v1.0.10](https://github.com/Bud-Open/wwmi-dx12-rt/releases/tag/v1.0.10).
 
 ## Key Features
 
-- **Native DX12 + Hardware Ray Tracing + Frame Generation**: Character mods render cleanly across hybrid raster passes and DXR ray-traced reflections/GI while keeping DLSS Frame Generation and 4K UHD intact—no downgrade to HD and no fallback to DX11. Asynchronous mod texture uploads are isolated to the game render queue with fence-gated publication to prevent black hair/face textures under Frame Generation.
-- **Compatible with Existing WWMI Mods**: Directly loads standard `WWMI` trees (`d3dx.ini`, `Core/WWMI/`, `Mods/RabbitFX/`, `Mods/*/`, and nested mod collections managed by `XXMI Launcher` or `IMM`) without converting mod files.
-- **Native texture filters (A23, on by default)**: 3Dmigoto v1.3.3 `[Filter]` / `dHash` matching and WWMI 1.2.2 Core's `Helpers.ini` `ps->srv_*` queries work in both DX12 Raster and DX12 RT.
-- **Live Controls That Actually Work in RT Mode**:
-  - **`F10`**: Hot-reload all mods and `.ini` files in-game without restarting.
-  - **`F6`**: Live toggle between modded and vanilla rendering across both hybrid raster and DXR reflections.
-  - **`Home`**: ReShade overlay with live `wwmi-dx12` RT status (`DX12 Ray Tracing + Hybrid Raster active`) and active mod count.
-- **Install Once, Launch Normally & Update In-App**:
-  - **Windows (Official Kuro Launcher / Steam)**: Mount once with the zero-dependency bilingual Obsidian Win32 GUI setup tool (auto-matches your Windows language, or pass `--lang en|zh`), then launch *Wuthering Waves* directly from the official launcher or Steam.
-  - **Linux / SteamOS / Steam Deck (Proton)**: Mount once via GUI or CLI, set Steam Launch Options once (`WINEDLLOVERRIDES="dxgi=n,b" %command%`), and click **Play** in Steam.
-  - **Seamless In-App Updates & One-Click Rollback (`v1.0.5+`)**: Setup asynchronously checks `releases/latest/download/update-manifest.json` on launch (silent when offline; toggleable anytime under **More → Auto-check updates on launch**). Updates download, verify SHA-256 digests, and deploy into isolated `versions/<ver>/` slots in place—preserving `WWMI/` mods, caches, custom `ReShade.ini` / `wwmi_dx12.ini`, third-party `*.addon64` add-ons, and Linux `LD_PRELOAD` paths—with one-click rollback anytime.
-- **100% Offline Game Runtime & 2-File Zero-Pollution Mount (`BasePath`)**:
-  - Upstream ReShade's update check and `wininet.lib` are removed: all in-game binaries (`dxgi.dll`, `wwmi_dx12.addon64`, `zz_wwmi_rt_pack.addon64`) remain **100% offline with zero network calls**.
-  - Places only **2 bootstrap files** (`dxgi.dll` + 2-line redirect `ReShade.ini`) inside `Client/Binaries/Win64/`, guarded by an executable allowlist (`Client-Win64-Shipping.exe` only—never hooks launcher executables).
-  - Add-ons (`.addon64`), RT shaders, `wwmi_dx12.ini`, caches, persistent toggles (`runtime/d3dx_user.ini`), and rotated logs stay **outside the game directory** (zero runtime writes to `Win64`).
-  - **Non-destructive uninstall**: Ledger-verified rollback stages only the 2 owned files and refuses to overwrite unrelated third-party `dxgi.dll` / `ReShade.ini` files.
-- **Self-Contained Open-Source Build Chain**: `CMake + Ninja` builds on Windows and Linux cross-compile with **zero proprietary Nektra linkage** (`NktHookLib64.lib` removed) and full reproducible `BUILD-PROVENANCE.json`, `SHA256SUMS.txt`, `update-manifest.json`, and third-party license bundles.
-
----
+- **DX12 raster and hardware ray tracing:** The RT pack adds hybrid raster and DXR support for compatible mod draws. If a replacement cannot be selected safely, affected passes can use the original game draw; a mod that looks right in the main view may still use original geometry in some RT effects.
+- **WWMI mod loading and texture matching:** Use an existing WWMI tree with `d3dx.ini`, `Core/WWMI/` and `Mods/`. Route 3 uses texture structure and visual evidence to help recover matches after resource-pack or game updates. A23 enables supported `[Filter]` / `dHash` matching and WWMI 1.2.2 texture queries; it is on by default. Mods that depend on DX11-specific behavior can still need changes.
+- **In-game controls:** `Home` opens ReShade; find **WWMI-DX12** in the add-ons panel. `F6` toggles A1 (bypass the add-on with RT off, disable mods with RT on). `F10` reloads mod definitions. **A4 Decensor** disables the close-camera fade on supported draws, including stock and modded characters. In v1.0.10 it covers RT on and off; it is not a blur or mosaic filter.
+- **External install and updates:** Setup mounts the paired `dxgi.dll` and a `ReShade.ini` redirect in `Client/Binaries/Win64/`. Add-ons, caches and diagnostic logs normally live in the external runtime folder. From v1.0.10, setup can also add the LOD0 helper in `Client/Config/UserEngine.ini` if the key is absent. It preserves an existing value and only reverts its own tracked change. The game plug-ins do not check for updates; Setup optionally checks GitHub, verifies the archive and can roll back when a previous slot or mount is available.
 
 ## Prerequisites
 
-Before installing, make sure you have:
-
-1. **DirectX 12 mode enabled** in *Wuthering Waves* (do **not** enable DX11 mode).
-2. A **WWMI mod directory**:
-   - If you already use `XXMI Launcher`, the installer detects your existing `WWMI` directory automatically.
-   - If you are starting fresh, use **Init Skeleton** in the installer, download the official [`WWMI-Package`](https://github.com/SpectrumQT/WWMI-Package) and copy its `Core/` folder into your `WWMI` directory, place character skins in `Mods/`, and keep **at most one copy** of `RabbitFX` under `Mods/` if your skins require it.
-
----
+1. Run the game in **DirectX 12** mode. Leave **Launch with DX11** off and omit `-dx11`.
+2. Use your existing WWMI folder, or create one with **Init Skeleton** in Setup (Linux CLI: `install --init-missing-wwmi`). For a new folder, copy `Core/` from [WWMI-Package](https://github.com/SpectrumQT/WWMI-Package) and put your skins in `Mods/`. If your mods need RabbitFX, use a single copy under `Mods/`.
 
 ## Texture Pack & Graphics Settings Compatibility
 
-| Resource Pack / Setting | Status | Notes & Recommendations |
-|---|---|---|
-| **`UHD` Pack (`-krqlv=uhd`)** | **Fully Verified (Recommended)** | Built-in Route 3 structural + 5-patch visual fingerprint online matcher (plus upstream `seed/` acceleration) resolves texture hash drift caused by 4K UHD re-encoding automatically. |
-| **`HD` Pack (Standard High-Def)** | **Native Support (Recommended)** | Most community WWMI mod hashes are authored against `HD` and hit the fast exact-hash path immediately. |
-| **`SD` Pack / Low Graphics Settings** | **Partial / Limited** | (1) Community mods target **LOD0 high-poly meshes**—keep **LOD Bias / Character Detail** on **High** so models do not revert to vanilla LOD1/LOD2; (2) Auxiliary unmatched textures downscaled below `256×256` safely fall back to vanilla textures. |
-| **Graphics API** | **DirectX 12 Required** | Never pass `-dx11` or check "Launch with DX11" (use vanilla XXMI Launcher for DX11). |
+| Setting | What to expect |
+|---|---|
+| **UHD / HD** | Keep the resource pack you actually have installed. Use `-krqlv=uhd` only for an installed UHD pack. Known hashes can match directly; unmatched textures may be resolved by Route 3 or fall back to the game's textures. |
+| **SD / low character detail** | Compatibility varies. Mods that target high-detail meshes may fail to match when the game switches to lower LODs. Keep character detail high when troubleshooting. |
+| **RT / DLSS Frame Generation** | Use the game's graphics options. Availability and frame-generation modes depend on your game, GPU, driver and Proton version; the mod runtime does not unlock them. No custom DLSS environment variables are needed for mod loading. |
 
-### Verified Mod Compatibility Scope
-
-> **Disclaimer**: Our runtime architecture is completely generic (zero per-character or per-skin hardcoding), **however we have only directly tested the community skins listed below** (under DX12 + Hardware Ray Tracing + 4K UHD `-krqlv=uhd`, alongside a single shared `RabbitFX` where required, on both `WWMI 1.1.0` and `WWMI 1.2.2`). We **cannot guarantee** that every community mod works out of the box.
-
-#### Reference Tested Environment (Linux / Proton)
-
-- **OS / GPU / Driver**: CachyOS Linux, NVIDIA GeForce RTX 5090 D (driver `620.70.06`)
-- **Compatibility Layer**: `dwproton-11.0-16-x86_64` + `Steam Linux Runtime 4.0`
-- **Reference Launch Command / Steam Launch Options** (DX12 + Hardware RT + 4K UHD + UTF-8 mod path guard + optional NVIDIA DLSS Multi-Frame Generation):
-  ```bash
-  SteamOS=1 PROTON_ENABLE_NGX_UPDATER=1 \
-  DXVK_NVAPI_DRS_SETTINGS="NGX_DLSS_FG_OVERRIDE=on,NGX_DLSSG_MODE=dynamic,NGX_DLSSG_DYNAMIC_TARGET_FRAME_RATE=240,NGX_DLSSG_DYNAMIC_MULTI_FRAME_COUNT_MAX=5" \
-  WINEDLLOVERRIDES="dxgi=n,b" HOST_LC_ALL=C.UTF-8 \
-  LD_PRELOAD="/path/to/WWMI-DX12-RT/lib/wine-filename-utf8.so" \
-  %command% -krqlv=uhd
-  ```
-  - Required for mod loading: `WINEDLLOVERRIDES="dxgi=n,b"` (plus `HOST_LC_ALL=C.UTF-8` and `LD_PRELOAD=...` if you have non-ASCII mod folder names).
-  - Optional (NVIDIA RTX 50 / DLSS-G users): `PROTON_ENABLE_NGX_UPDATER=1` and `DXVK_NVAPI_DRS_SETTINGS=...` (omit if not using dynamic multi-frame generation; omit `-krqlv=uhd` if your client uses the HD pack).
-
-Verified working in our test environment:
-- `Chisa Shrine Maiden NSFW`
-- `Hiyuki - Mist of Morning Glory`
-- `hsin-Moonover Fox`
-- `Iuno Sapphire Moon`
-- `Lily Lewd Saint`
-- `Lynae - Origin Toggle`
-- `shorekeeper OL NSFW switch`
-- `Suoming-Crimson Nocturne`
-- `洛瑟菈-暗夜魅影-序列045`
-- `清宵-夏日清风-序列058`
-- `穗穗-白澜穗光-序列053`
-
-If a mod does not render properly or fails to load in your setup, please open a **[GitHub Issue](https://github.com/Bud-Open/wwmi-dx12-rt/issues)** and include:
-1. The **mod name** and **download link**;
-2. Your latest `wwmi_dx12_candidate-*.log` (from `<ExternalFolder>/runtime/logs/`);
-3. Your graphics settings (**Ray Tracing ON/OFF**, **DLSS/FSR Frame Generation**, `UHD`/`HD`/`SD` pack, and any other active ReShade add-ons).
-
----
+For v1.0.10, the A4 on/off comparison was tested locally on Linux/Proton with DX12 and UHD, with RT off and on. Windows official-launcher feedback for this fix is tracked in [Issue #3](https://github.com/Bud-Open/wwmi-dx12-rt/issues/3). Mod compatibility can change with game updates, mod revisions and the scene or character form being drawn.
 
 ## Quick Start & Uninstall
 
-Download the latest portable archive from **[GitHub Releases](https://github.com/Bud-Open/wwmi-dx12-rt/releases)**:
+Close the game before installing, updating, rolling back or uninstalling. Download and fully extract the portable archive from **[GitHub Releases](https://github.com/Bud-Open/wwmi-dx12-rt/releases)**:
 - Windows: `WWMI-DX12-RT-win64.zip`
 - Linux / SteamOS / Steam Deck: `WWMI-DX12-RT-linux.tar.gz`
 
 ### 1. Windows (Official Kuro Launcher & Steam)
 
 1. Extract `WWMI-DX12-RT-win64.zip` to a fixed folder **outside** the game directory (for example `D:\Tools\WWMI-DX12-RT`—never extract directly into `Client\Binaries\Win64`).
-2. Double-click **`WWMI-DX12-RT-Setup.exe`** (single-file, zero-dependency bilingual Obsidian Win32 GUI):
+2. Run **`WWMI-DX12-RT-Setup.exe`** from the extracted folder, alongside the packaged runtime files:
    - Auto-detects *Wuthering Waves* across the official Kuro Launcher and Steam libraries (click **Browse** for custom paths).
-   - Auto-links `%AppData%\XXMI Launcher\WWMI` (or click **Init Skeleton** and copy `WWMI-Package`'s `Core/` inside).
+   - Confirm the detected WWMI folder (commonly `%AppData%\XXMI Launcher\WWMI`), or choose it manually. For a fresh folder, click **Init Skeleton** and copy `Core/` from WWMI-Package.
    - Click **Install & Enable**, then close the window once it reports success.
 3. **Play**: Open the official **Kuro Launcher** or **Steam** as usual and start the game in **DirectX 12** mode.
 4. **In-App Update, Side-by-Side Upgrade, Rollback & Uninstall**:
    - **In-App Seamless Update (`v1.0.5+`)**: Simply open `WWMI-DX12-RT-Setup.exe`; when a newer release is available, click **Update Now** on the banner (or run `WWMI-DX12-RT-Setup.exe --cli update`) to download, verify SHA-256, and switch version slots in place without moving folders or shortcuts.
-   - **Side-by-Side Upgrade (incl. from `v1.0.2`–`v1.0.4`)**: Extract the new ZIP into a separate folder and run its `WWMI-DX12-RT-Setup.exe` to verify and migrate your `ReShade.ini`, `wwmi_dx12.ini`, caches, and third-party `*.addon64` while keeping the old folder intact.
-   - **One-Click Rollback & Uninstall**: Use **More → Roll Back** (`--cli rollback`) anytime to return to the previous version, or click **Uninstall** to restore a clean `Win64` directory. Uninstall before moving to a different game install folder.
+   - **Side-by-Side Upgrade (incl. from `v1.0.2`–`v1.0.4`)**: Extract the new ZIP into a separate folder and run its `WWMI-DX12-RT-Setup.exe` to migrate eligible settings, caches and add-ons from the verified previous mount. The old folder stays in place.
+   - **One-Click Rollback & Uninstall**: Use **More → Roll Back** (`--cli rollback`) if a previous version is available, or click **Uninstall** to remove the tracked mount files. Uninstall before moving to a different game install folder.
 
 ### 2. Linux / SteamOS / Steam Deck (Proton)
 
 1. Extract `WWMI-DX12-RT-linux.tar.gz` to a fixed folder (for example `~/Tools/WWMI-DX12-RT`):
    ```bash
-   # GUI wizard (auto-detects kdialog / zenity)
+   # GUI wizard
    ./wwmi-dx12-setup gui
 
-   # Optional: create a desktop application menu entry
-   ./wwmi-dx12-setup desktop-entry
-
-   # Or CLI mode: doctor / install / check-update / update / rollback / uninstall
+   # Or use the terminal instead of the GUI:
    ./wwmi-dx12-setup doctor
-   ./wwmi-dx12-setup install --init-missing-wwmi
-   ./wwmi-dx12-setup check-update
-   ./wwmi-dx12-setup update        # in-place slot update; keeps LD_PRELOAD path unchanged
-   ./wwmi-dx12-setup rollback      # one-click rollback to previous version
-   ./wwmi-dx12-setup uninstall
+   ./wwmi-dx12-setup install
    ```
+   For a fresh WWMI folder, add `--init-missing-wwmi` to `install`, then populate `Core/` and `Mods/`. Run `./wwmi-dx12-setup --help` for separate commands such as `check-update`, `update`, `rollback`, `uninstall` and `desktop-entry`.
 2. **One-Time Steam Launch Options** (**Steam → Wuthering Waves → Properties → Launch Options**):
    - ASCII mod folder names:
      ```text
      WINEDLLOVERRIDES="dxgi=n,b" %command%
      ```
-   - Non-ASCII / Chinese mod folder names: run `./wwmi-dx12-setup gui --proton-utf8-guard` (or pass `--proton-utf8-guard` to `install`) and copy the printed string into Steam Launch Options. Modern Proton uses [`HOST_LC_ALL=C.UTF-8`](https://github.com/ValveSoftware/Proton#runtime-config-options); if enabling the optional `LD_PRELOAD` shim, keep both extract and install paths free of spaces and colons.
+   - Non-ASCII / Chinese mod folder names: run `./wwmi-dx12-setup gui --proton-utf8-guard` (or pass `--proton-utf8-guard` to `install`) and copy the printed string into Steam Launch Options. Use the options generated for your install; keep the paths used by the optional `LD_PRELOAD` shim free of spaces and colons.
 3. **Flatpak Steam Note**: Run `./wwmi-dx12-setup doctor`—if your external folder or `WWMI` tree lies outside Flatpak Steam's sandbox, `doctor` prints the exact `flatpak override --user --filesystem=...` command to grant access.
 4. **Play**: Click **Play** directly in Steam.
 
@@ -145,23 +76,14 @@ Download the latest portable archive from **[GitHub Releases](https://github.com
 
 ## Troubleshooting & FAQ
 
-- **Mods are not loading (game shows vanilla models)**
-  - Confirm *Wuthering Waves* is running in **DirectX 12** mode (not DX11).
-  - On Linux/Proton, verify `WINEDLLOVERRIDES="dxgi=n,b" %command%` is set in Steam Launch Options.
-  - Press **`Home`** in-game and confirm the status panel shows green `DX12 Ray Tracing + Hybrid Raster active` and `Active mods > 0`.
-  - Confirm `Core/WWMI/WuWa-Model-Importer.ini` exists inside your `WWMI` directory.
-- **Installer refuses to overwrite existing `dxgi.dll` or `ReShade.ini` / Coexisting with RenoDX or other ReShade add-ons**
-  - This safety check prevents clobbering third-party ReShade/OptiScaler/XXMI files or orphaned mounts. Back up and move the pre-existing `Win64/dxgi.dll` and `Win64/ReShade.ini` (or run **Uninstall** from your previous WWMI-DX12-RT folder), then re-run **Install & Enable**.
-  - **Important**: WWMI-DX12-RT requires its paired `dxgi.dll` (`ReShade64-game-forward.dll`) to expose DX12+RT hooks—never swap it for stock ReShade `dxgi.dll`.
-  - To load third-party ReShade add-ons (such as RenoDX) alongside WWMI-DX12-RT, either copy their `*.addon64` files into `<ExternalFolder>/reshade-addons/`, or set `LoadGameDirAddons=1` (or `ExtraAddonPaths=<dir1>,<dir2>`) under `[ADDON]` in `<ExternalFolder>/ReShade.ini` (UTF-8). Custom settings in `<ExternalFolder>/ReShade.ini` are preserved on upgrades. If mods fail during gameplay, temporarily disable third-party add-ons to rule out hook conflicts.
-- **WWMI Core version compatibility (`1.1.0` & `1.2.2+`)**
-  - Both legacy `WWMI 1.1.0` and newer `WWMI 1.2.2+` core packages work out of the box. Native texture filters replace the DX11-only `XXMI DLL v1.3.3+` requirement in DX12, while genuine mod version warnings remain dismissible with **`X`**.
-- **Legacy Hash Mod textures mis-match on 4K UHD (`-krqlv=uhd`)**
-  - Route 3 automatically learns and caches matches online; for stubborn legacy mods, use the offline hash-free migrator and seed tools documented in [`tools/README.md`](./tools/README.md).
-- **Does WWMI-DX12-RT connect to the internet?**
-  - The in-game runtime (`dxgi.dll`, `wwmi_dx12.addon64`, `zz_wwmi_rt_pack.addon64`) is **100% offline** with zero networking code. Only the setup utility optionally checks `releases/latest/download/update-manifest.json` on launch (silent when offline; can be disabled anytime via **More → Auto-check updates on launch** or `./wwmi-dx12-setup auto-check off`).
-- **Where are runtime logs and caches stored?**
-  - Inside `<ExternalFolder>/runtime/logs/` and `<ExternalFolder>/runtime/cache/`. Nothing is written inside `Client/Binaries/Win64/` during gameplay.
+- **Mods are missing:** Use DX12 and turn off any DX11 launch option. On Proton, check the `dxgi` override. Open the ReShade overlay with `Home`, find **WWMI-DX12**, confirm **A1** is unchecked and check the active-mod count. The green `DX12 Ray Tracing + Hybrid Raster active` line is expected only when the RT pack is active; mods also run with RT off. Verify that the selected WWMI folder contains `d3dx.ini`, `Core/WWMI/WuWa-Model-Importer.ini` and your `Mods/` directory.
+- **A4 makes no difference:** Use v1.0.10 or later. Move the camera close enough for the stock fade to appear with A4 off, then switch A4 on in the same spot. The DX12 control is the **A4** checkbox, not RabbitFX's DX11 backslash shortcut. If the difference is still missing or the body disappears, follow the reporting steps below.
+- **Some pieces look vanilla only with RT on:** If you changed the hybrid skinning mode to `exact`, first try `skin_mode=base` under `[wwmi-dx12]` in the active `wwmi_dx12.ini` and restart the game. With `exact`, a draw can keep the game's appearance when the required deformation data is unavailable. This is separate from A4.
+- **Setup refuses to overwrite `dxgi.dll` or `ReShade.ini`:** Uninstall a previous mount through its original setup if available. Otherwise identify and back up the existing files before moving them. Keep the project's paired `dxgi.dll`; a stock ReShade DLL is not a drop-in replacement. Other `*.addon64` plug-ins can be placed in the external `reshade-addons/` folder, but compatibility varies. Temporarily disable them when isolating a conflict.
+- **Some textures are wrong after a game or resource-pack update:** Route 3 can learn updated matches during gameplay. See [texture migration and seed tools](./tools/README.md) when the match stays wrong.
+- **Logs and updates:** With a release install, look in the active external runtime root under `runtime/logs/` and `runtime/cache/`. On Linux, use `./wwmi-dx12-setup doctor` to identify the active mount. The game add-ons do not check for updates; Setup's GitHub checks can be turned off in **More → Auto-check updates on launch**, or with `./wwmi-dx12-setup auto-check off`.
+
+When [reporting an issue](https://github.com/Bud-Open/wwmi-dx12-rt/issues), include the release version, Windows or Proton version, launcher, RT and frame-generation settings, resource pack, and whether the problem occurs on a stock or modded character. For mods, include the mod name and link if shareable. For a reproducible rendering problem, enable **A2**, set **A3** to level **1**, reproduce once, and attach the newest `wwmi_dx12_candidate-*.log`. You can redact personal paths.
 
 ---
 
@@ -188,7 +110,7 @@ wwmi-dx12-rt/
 
 ## Building from Source & Testing
 
-This repository includes a self-contained `CMake + Ninja` build chain with zero proprietary `.obj` dependencies, supporting native Windows builds (CI-verified in [`.github/workflows/ci-build.yml`](./.github/workflows/ci-build.yml)) and Linux cross-compilation:
+This repository includes a self-contained `CMake + Ninja` build chain with zero proprietary `.obj` dependencies, supporting native Windows builds (see [the CI workflow](./.github/workflows/ci-build.yml)) and Linux cross-compilation:
 
 - **Prerequisites**:
   - **Windows (Native)**: Visual Studio / MSVC Build Tools (with `ClangCL`), `CMake >= 3.23`, `Ninja`, `Python >= 3.10`.
@@ -216,7 +138,7 @@ python3 scripts/package_release.py --target win64   # or --target linux / --targ
 ### Shader & Reproducibility Notes
 
 - `zz_wwmi_rt_pack` ships only the 10 compute shaders built from `source/shaders/rt_pack/*.hlsl` (compiled via pinned DXC on Windows; matching `.cso` used for Linux cross-builds). The 3 upstream base shaders (`Bc7Half`, `BufCopy`, `IbVbHash`) and PCRE2 10.30 (BSD) have their full matching source code in the pinned upstream checkout.
-- No game-captured DXIL shaders or pre-baked character profiles are redistributed. Native RT geometry discovery runs automatically on startup with external caching; optional upstream `wwmi_dx12_seed` files can accelerate initial texture matching, while a clean build without seeds also works out of the box via Route 3 online learning. Whenever insufficient evidence exists for a replacement path, native ray-tracing dispatch is preserved untouched.
+- The packages do not include game-captured DXIL. Packaged texture seed data can help initial matching; Route 3 also learns from textures observed during gameplay. When an RT replacement cannot be selected safely, the corresponding native work is retained.
 - GLAD compiles from checked-in generated sources by default (no Jinja2 required); pass `-DWWMI_REGENERATE_GLAD=ON` with Jinja2 installed to regenerate.
 - Every release archive embeds `BUILD-PROVENANCE.json` verified against `build-manifest.json`, recording the exact repository commit, clean-tree status, and pinned upstream revisions.
 
