@@ -425,18 +425,20 @@ bool PatchText(Module& m, const RfxDxilSpec& spec, RfxDxilResult& out)
     }
     if (!spec.cuts.empty()) return Cut(m, fn, sig_node, spec.cuts, out);
     if (!spec.inject) {
-        const auto s0 = Operands(m.Node(sig_node));
-        const int  il = s0.empty() ? -1 : NodeRef(s0[0]);
-        if (il < 0) {
-            why = "no input signature";
+        // Native PSOs are considered without a Mod claim. Only the exact Bayer
+        // camera-fade chain is proof here; IGN and vertex masking stay as shipped.
+        if (!spec.decensor) {
+            why = "camera-fade patch disabled";
             return false;
         }
-        const std::string dc = Decensor(m, il, out);
-        if (!out.decensored && !out.degated && !out.unmasked) {
-            why = "no censor chain";
+        const auto camera = wwmi::rfx_decensor::NeutralizeBayerDitherOpacityMasks(m.t);
+        out.unmasked = camera.total();
+        if (!out.unmasked) {
+            why = "no Bayer camera-fade chain";
             return false;
         }
-        why = "decensor only: " + dc;
+        why = "Bayer camera-fade only: " + std::to_string(camera.camera_volume_neutralized) +
+            " volume + " + std::to_string(camera.camera_scalar_neutralized) + " scalar";
         return true;
     }
     if (res_node < 0) {

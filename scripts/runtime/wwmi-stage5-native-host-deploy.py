@@ -19,11 +19,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
 from wwmi_rt_extra_data import RT_PACK_SHADERS
+
+USER_ENGINE_SECTION = "ConsoleVariables"
+USER_ENGINE_LOD_KEY = "r.Kuro.SkeletalMesh.DistanceLODBaseFOV"
+USER_ENGINE_LOD_VALUE = "165"
 
 GAME_WIN64 = Path.home() / ".local/share/Steam/steamapps/common/Wuthering Waves/Client/Binaries/Win64"
 # /proc/comm 会截断到 15 字节，因此一律比对 cmdline argv[0] 的 basename。
@@ -265,6 +271,125 @@ def write_text_exclusive(target: Path, text: str, *, utf16le: bool = False) -> i
     return len(data)
 
 
+def user_engine_ini_path(win64: Path) -> Path | None:
+    """Resolve <GameRoot>/Client/Config/UserEngine.ini only for standard Client/Binaries/Win64 layouts."""
+    if win64.name.lower() != "win64" or win64.parent.name.lower() != "binaries":
+        return None
+    client_dir = win64.parent.parent
+    if not client_dir.is_dir() or client_dir.is_symlink():
+        return None
+    config_dir = client_dir / "Config"
+    if config_dir.is_symlink():
+        return None
+    target = config_dir / "UserEngine.ini"
+    if target.is_symlink():
+        return None
+    return target
+
+
+def _parse_ini_section_and_key(line: str) -> tuple[str | None, tuple[str, str] | None]:
+    stripped = line.strip()
+    if not stripped or stripped.startswith(";") or stripped.startswith("#"):
+        return None, None
+    if stripped.startswith("[") and stripped.endswith("]") and len(stripped) >= 2:
+        return stripped[1:-1].strip(), None
+    if "=" in stripped:
+        k, v = stripped.split("=", 1)
+        return None, (k.strip(), v.strip())
+    return None, None
+
+
+def _plan_user_engine_lod_edit(raw_bytes: bytes | None) -> tuple[str, bool, bytes | None]:
+    """Return (action, created_section, new_bytes_or_None) for lossless UserEngine.ini LOD0 guard."""
+    if raw_bytes is None:
+        text = f"\n[{USER_ENGINE_SECTION}]\n{USER_ENGINE_LOD_KEY}={USER_ENGINE_LOD_VALUE}\n"
+        return "created", True, text.encode("utf-8")
+
+    has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
+    body = raw_bytes[3:] if has_bom else raw_bytes
+    eol = "\r\n" if b"\r\n" in body else "\n"
+    text = body.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+
+    sec_lower = USER_ENGINE_SECTION.lower()
+    key_lower = USER_ENGINE_LOD_KEY.lower()
+    in_target_sec = False
+    found_sec = False
+    sec_header_idx = -1
+    last_nonblank_in_sec = -1
+
+    for idx, line in enumerate(lines):
+        sec, kv = _parse_ini_section_and_key(line)
+        if sec is not None:
+            in_target_sec = (sec.lower() == sec_lower)
+            if in_target_sec and not found_sec:
+                found_sec = True
+                sec_header_idx = idx
+                last_nonblank_in_sec = idx
+            continue
+        if in_target_sec:
+            if kv is not None and kv[0].lower() == key_lower:
+                return "untouched", False, None
+            if line.strip():
+                last_nonblank_in_sec = idx
+
+    entry_line = f"{USER_ENGINE_LOD_KEY}={USER_ENGINE_LOD_VALUE}"
+    if found_sec:
+        insert_at = max(sec_header_idx, last_nonblank_in_sec) + 1
+        new_lines = lines[:insert_at] + [entry_line] + lines[insert_at:]
+        created_section = False
+    else:
+        new_lines = list(lines)
+        if new_lines and new_lines[-1].strip():
+            new_lines.append("")
+        new_lines.extend([f"[{USER_ENGINE_SECTION}]", entry_line])
+        created_section = True
+
+    out_text = eol.join(new_lines) + eol
+    out_bytes = (b"\xef\xbb\xbf" if has_bom else b"") + out_text.encode("utf-8")
+    return "appended_key", created_section, out_bytes
+
+
+def inspect_user_engine_lod_guard(win64: Path) -> dict | None:
+    target = user_engine_ini_path(win64)
+    if target is None:
+        return None
+    raw = target.read_bytes() if target.is_file() else None
+    action, created_section, _ = _plan_user_engine_lod_edit(raw)
+    return {
+        "path": str(target),
+        "action": action,
+        "section": USER_ENGINE_SECTION,
+        "key": USER_ENGINE_LOD_KEY,
+        "value": USER_ENGINE_LOD_VALUE,
+        "created_section": created_section,
+    }
+
+
+def apply_user_engine_lod_guard(win64: Path) -> dict | None:
+    target = user_engine_ini_path(win64)
+    if target is None:
+        return None
+    raw = target.read_bytes() if target.is_file() else None
+    action, created_section, new_bytes = _plan_user_engine_lod_edit(raw)
+    if new_bytes is not None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.parent / f".wwmi-lod-{uuid.uuid4().hex[:12]}.tmp"
+        with tmp.open("xb") as handle:
+            handle.write(new_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, target)
+    return {
+        "path": str(target),
+        "action": action,
+        "section": USER_ENGINE_SECTION,
+        "key": USER_ENGINE_LOD_KEY,
+        "value": USER_ENGINE_LOD_VALUE,
+        "created_section": created_section,
+    }
+
+
 def deploy(package: Path, results: Path, dry_run: bool, win64: Path | None = None,
            profile: str = "observer", wwmi_tree: Path | None = None,
            uav_observe: bool = False) -> int:
@@ -336,6 +461,12 @@ def deploy(package: Path, results: Path, dry_run: bool, win64: Path | None = Non
             print(f"[dry-run] wwmi_dir={wwmi_win}")
             if uav_observe:
                 print("[dry-run] uav_observe=1（本次会话）")
+            lod_plan = inspect_user_engine_lod_guard(win64)
+            if lod_plan is not None:
+                print(
+                    f"[dry-run] LOD0 护航：{lod_plan['path']}（action={lod_plan['action']}, "
+                    f"{lod_plan['key']}={lod_plan['value']}）"
+                )
         print(
             f"[dry-run] 进程扫描：可读 {scan['cmdline_readable']}，"
             f"不可读 {scan['cmdline_unreadable']}，命中 {len(scan['detected'])}"
@@ -415,6 +546,12 @@ def deploy(package: Path, results: Path, dry_run: bool, win64: Path | None = Non
                 size = copy_exclusive(sources[relative], target)
             entry.update(created=True, size=size, created_utc=now())
             write_manifest(manifest_path, record)
+
+        if profile == "candidate":
+            lod_guard = apply_user_engine_lod_guard(win64)
+            if lod_guard is not None:
+                record["user_engine_lod_guard"] = lod_guard
+                write_manifest(manifest_path, record)
 
         record["state"] = "deployed"
         record["finished_utc"] = now()

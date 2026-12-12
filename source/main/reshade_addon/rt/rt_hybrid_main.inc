@@ -557,8 +557,10 @@ static bool RtFinishHybridSection(StreamContext& ctx,bool complete,InjectFrame& 
         return reject("hybrid-commit-refused", &ctx.requested.front());
     const auto &graphics=CmdGfx(fr.da.cmd_list);
     auto *cl=fr.da.d3d12_cl;
-    const auto issued_pso=ctx.depth_only?graphics.gfx_pso:graphics.gfx_restore();
-    cl->SetPipelineState(reinterpret_cast<ID3D12PipelineState*>(issued_pso));
+    const auto selected=ctx.depth_only?graphics.gfx_pso:graphics.gfx_restore();
+    const auto variant=ctx.depth_only?0:RtCameraFadeVariant(fr.da.cmd_list,selected);
+    RtCameraFadeScope fade{cl,selected,variant,RtFadeRoute::hybrid};
+    const auto issued_pso=fade.issued;
     const D3D12_VERTEX_BUFFER_VIEW vb{g.position_gpu_va,UINT(g.position_bytes),g.position_stride};
     const D3D12_INDEX_BUFFER_VIEW ib{g.index_gpu_va,UINT(g.index_bytes),DXGI_FORMAT_R32_UINT};
     cl->IASetVertexBuffers(0,1,&vb);cl->IASetIndexBuffer(&ib);

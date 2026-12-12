@@ -312,6 +312,7 @@ void RtRasterDetach(){
 #include "rt_visible_window.inc"
 #include "rt_previous_cloth_trace.inc"
 #include "rt_native_ps_formats.inc"
+#include "rt_camera_fade.inc"
 #include "rt_stream_section.inc"
 bool RtDrawComponent(InjectFrame&,int,const WwmiMod::Component*,RtDrawExecution&);
 enum class MaskedMaterial {none,captured,sibling};
@@ -1012,7 +1013,19 @@ static RtDrawOutcome RtSelectGpuSkinDraw(reshade::api::command_list *list,uint32
 }
 
 bool RtTryGpuSkinDraw(reshade::api::command_list *list,uint32_t count,uint32_t instances,uint32_t first,int32_t base,uint32_t first_instance){
-    return RtSelectGpuSkinDraw(list,count,instances,first,base,first_instance).cancels_native();
+    const auto outcome=RtSelectGpuSkinDraw(list,count,instances,first,base,first_instance);
+    if(outcome.cancels_native())return true;
+    if(outcome.plan_violation||!list||!count||!instances||!g_decensor)return false;
+    // A true result here must replace exactly one native draw, never replay
+    // a submitted Mod or hidden section. Forward through the unwrapped list.
+    const auto selected=CmdGfx(list).gfx_restore();
+    const auto variant=RtCameraFadeVariant(list,selected);
+    if(!variant)return false;
+    auto *cl=reinterpret_cast<ID3D12GraphicsCommandList*>(list->get_native());
+    if(!cl)return false;
+    RtCameraFadeScope fade{cl,selected,variant,RtFadeRoute::native};
+    wwmi::binding_client::DrawIndexedInstanced(cl,count,instances,first,base,first_instance,103);
+    return true;
 }
 
 #include "../textures/tex_struct_fallback_api.h"

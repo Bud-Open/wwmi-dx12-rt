@@ -738,17 +738,18 @@ public:
                 LookupVisualResolved(load, idx->fingerprint, dm, comp, ds.vis_key, &vr)) {
                 matched_key = ds.vis_key;
             }
+            bool matched_is_cutout = false;
             if (matched_key) {
-                const bool is_cutout_bind = ds.is_cutout || (vr.tier == "cutout_neutralizer") ||
+                matched_is_cutout = ds.is_cutout || (vr.tier == "cutout_neutralizer") ||
                     (ds.hash && TexLookIsCutoutMask(ds.hash)) || !IsComponentDds(*idx, vr.fq);
-                if (is_cutout_bind && yield_cutout_to_unique_excl(ds)) {
+                if (matched_is_cutout && yield_cutout_to_unique_excl(ds)) {
                     EraseVisualResolved(load, idx->fingerprint, comp, matched_key);
                     if (!IsMaterialTexDims(ds.w, ds.h)) ds.resolved = true;
                     continue;
                 }
             }
             bool obs_changed = false;
-            if (ds.vis_key && (!matched_key || matched_key == ds.vis_key)) {
+            if (!matched_is_cutout && !ds.is_cutout && ds.vis_key && (!matched_key || matched_key == ds.vis_key)) {
                 const uint32_t dim = (std::max)(ds.w, ds.h);
                 obs_changed = RecordObservedLod(load, dm, comp, ds.vis_key, ds.vfmt, dim);
             }
@@ -764,8 +765,7 @@ public:
                     }
                 }
                 resolved_fqs.push_back(vr.fq);
-                const bool is_cutout_bind = ds.is_cutout || (vr.tier == "cutout_neutralizer") ||
-                    (ds.hash && TexLookIsCutoutMask(ds.hash)) || !IsComponentDds(*idx, vr.fq);
+                const bool is_cutout_bind = matched_is_cutout;
                 if (is_cutout_bind) {
                     if (ds.hash) TexLookMarkCutoutMask(ds.hash);
                     if (ds.canon_hash && ds.canon_hash != ds.hash) TexLookMarkCutoutMask(ds.canon_hash);
@@ -1503,6 +1503,10 @@ private:
             changed = (prev == visual_resolved_.end() || _wcsicmp(prev->second.fq.c_str(), vr.fq.c_str()) != 0);
             const bool tier_changed = (prev == visual_resolved_.end() || prev->second.tier != vr.tier);
             visual_resolved_[dk] = vr;
+            if (auto oit = observed_lods_.find(DmCompKey(dm, comp)); oit != observed_lods_.end()) {
+                auto& v = oit->second;
+                v.erase(std::remove_if(v.begin(), v.end(), [&](const ObsLod& e) { return e.lod == hash; }), v.end());
+            }
             const std::string fq_u8 = WideToUtf8(vr.fq);
             auto              dp = disk_cache_.find(dk);
             if (dp == disk_cache_.end() || _stricmp(dp->second.c_str(), fq_u8.c_str()) != 0) {
@@ -2010,12 +2014,15 @@ private:
             }
             if (mutated) state_seq_.bump();
         };
-        if (!shared_hashes.empty()) {
-            obs.erase(std::remove_if(obs.begin(), obs.end(),
-                          [&](const ObsLod& e) { return shared_hashes.count(e.lod) != 0; }),
-                obs.end());
-            if (obs.empty()) { mark_evaluated(); return; }
-        }
+        // Exclude cross-component engine textures AND confirmed binary cutout masks from visual
+        // component-DDS matching so a neutralized cutout mask can never be rebound to a diffuse/normal DDS.
+        obs.erase(std::remove_if(obs.begin(), obs.end(),
+                      [&](const ObsLod& e) {
+                          return (!shared_hashes.empty() && shared_hashes.count(e.lod) != 0) ||
+                              TexLookIsCutoutMask(e.lod);
+                      }),
+            obs.end());
+        if (obs.empty()) { mark_evaluated(); return; }
         // Collapse streaming sub-mip observations whose proven mip0 parent is already present
         // in obs or already resolved, so a lower mip never competes against its own parent
         // and scrambles twin assignments.
@@ -2361,7 +2368,8 @@ private:
             bool  new_strong_shared = false;
             for (const auto& item : resolved_batch) {
                 const uint32_t             lod = std::get<0>(item);
-                if (shared != shared_engine_hashes_.end() && shared->second.count(lod)) continue;
+                if ((shared != shared_engine_hashes_.end() && shared->second.count(lod)) || TexLookIsCutoutMask(lod))
+                    continue;
                 const VisualResolvedEntry& ent = std::get<1>(item);
                 const double               ssim = std::get<2>(item);
                 const bool                 is_excl = std::get<4>(item);

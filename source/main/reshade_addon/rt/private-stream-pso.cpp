@@ -356,7 +356,7 @@ void RtObserveNativeNoPixelEffects(uint64_t pipeline,uint32_t count,const pipeli
     g_rt_no_pixel_effects.insert_or_assign(pipeline,effects);
 }
 
-RtRasterEffects RtReadRasterEffects(uint64_t pipeline,uint8_t attached,bool om_known,bool dsv)
+RtRasterEffects RtReadRasterEffects(uint64_t pipeline,uint8_t attached,bool om_known,bool dsv,uint64_t expected_layout)
 {
     std::lock_guard lk(g_pso_clone_mtx);
     const auto i=g_pso_clone.find(pipeline);
@@ -364,6 +364,7 @@ RtRasterEffects RtReadRasterEffects(uint64_t pipeline,uint8_t attached,bool om_k
     if(i!=g_pso_clone.end())proof=&i->second;
     else if(const auto raw=g_rt_effect_inputs.find(pipeline);raw!=g_rt_effect_inputs.end())proof=&raw->second;
     RtRasterEffects out;
+    if(expected_layout&&(!proof||proof->layout.handle!=expected_layout))return out;
     if(proof){
         auto &clone=*proof;
         if(!clone.private_effects_ready){

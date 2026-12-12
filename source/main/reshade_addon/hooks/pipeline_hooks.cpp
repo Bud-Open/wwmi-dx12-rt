@@ -5,6 +5,8 @@
 #include "rt_program_admission.hpp"
 #include "../mods/shader_alias.h" // AliasShaderHashAlways -- shader identity is registered at creation
 #include "../hud/uid_hide.h"
+#include "../mods/port_section.h" // kBonesCbufferBytes
+#include "../rabbitfx/rfx_decensor_policy.hpp"
 #include "../../src/dxil_cb.h"    // DxilCbuffers -- the VS's declared cbuffer sizes, from the DXIL metadata
 #include <array>
 
@@ -48,6 +50,8 @@ bool                                           PipelineCullMode(uint64_t pso, cu
 // replaced table is kept, never freed, so a lookup still inside it stays safe. A hash is only ever
 // written non-zero; a destroyed PSO's are zeroed.
 namespace {
+enum class NativeFade : uint8_t { excluded, color, candidate };
+
 struct PsoSlot {
     std::atomic<uint64_t> key{ 0 };
     std::atomic<uint64_t> vc{ 0 };
@@ -58,9 +62,9 @@ struct PsoSlot {
     std::atomic<bool>     text{ false };
     std::atomic<uint64_t> uc{ 0 };
     std::atomic<uint32_t> ucz{ 0 };
-    std::atomic<bool>     chr{ false };
-    std::atomic<uint32_t> chrg{ 0 };
-}; // dc: 0 = not asked, 1 = asked / none, else the variant; psr: PipelinePsReadMask; text: its PS draws UI text; uc: as dc, the UID-cut variant for the back buffer size ucz; chr: its PS was seen on a character draw, as of character-shader generation chrg
+    std::atomic<NativeFade> dc_candidate{ NativeFade::excluded };
+    std::atomic<bool>     dc_used{ false };
+}; // dc: 0 = not asked, 1 = asked / none, else the variant; psr: PipelinePsReadMask; text: its PS draws UI text; uc: as dc, the UID-cut variant for the back buffer size ucz; dc_candidate: the native PSO can be checked for camera fade
 struct PsoTab {
     uint32_t cap;
     PsoSlot* e;
@@ -109,8 +113,8 @@ PsoSlot* PsoSlotOf(uint64_t key, bool create)
             n->text.store(o.text.load(std::memory_order_relaxed), std::memory_order_relaxed);
             n->uc.store(o.uc.load(std::memory_order_relaxed), std::memory_order_relaxed);
             n->ucz.store(o.ucz.load(std::memory_order_relaxed), std::memory_order_relaxed);
-            n->chr.store(o.chr.load(std::memory_order_relaxed), std::memory_order_relaxed);
-            n->chrg.store(o.chrg.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            n->dc_candidate.store(o.dc_candidate.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            n->dc_used.store(o.dc_used.load(std::memory_order_relaxed), std::memory_order_relaxed);
             n->key.store(k, std::memory_order_release);
         }
         g_pso_tab.store(g, std::memory_order_release);
@@ -121,23 +125,7 @@ PsoSlot* PsoSlotOf(uint64_t key, bool create)
     ++g_pso_used;
     return s;
 }
-std::mutex                   g_char_ps_mtx;
-std::unordered_set<uint64_t> g_char_ps; // under g_char_ps_mtx
-std::atomic<uint32_t>        g_char_ps_gen{ 0 };
-bool                         PsoCharacterPs(PsoSlot* s, uint64_t ps)
-{
-    const uint32_t gen = g_char_ps_gen.load(std::memory_order_acquire);
-    if (s->chrg.load(std::memory_order_acquire) != gen) {
-        bool chr;
-        {
-            std::lock_guard l(g_char_ps_mtx);
-            chr = g_char_ps.count(ps) != 0;
-        }
-        s->chr.store(chr, std::memory_order_release);
-        s->chrg.store(gen, std::memory_order_release);
-    }
-    return s->chr.load(std::memory_order_acquire);
-}
+
 }
 void PsoBoundHashes(uint64_t pso, uint64_t* vs_or_cs, uint64_t* ps, uint64_t* gs)
 {
@@ -151,11 +139,15 @@ void PsoBoundHashes(uint64_t pso, uint64_t* vs_or_cs, uint64_t* ps, uint64_t* gs
 uint64_t PsoDecensorVariant(device* dev, uint64_t pso)
 {
     PsoSlot* s = PsoSlotOf(pso, false);
-    if (!s) return 0;
-    const uint64_t ps = s->ps.load(std::memory_order_acquire);
-    if (!ps || !PsoCharacterPs(s, ps)) return 0;
+    if (!s || s->dc_candidate.load(std::memory_order_acquire) != NativeFade::candidate) return 0;
     const uint64_t v = s->dc.load(std::memory_order_acquire);
-    if (v > 1) return v;
+    if (v > 1) {
+        if (g_debug && !s->dc_used.load(std::memory_order_relaxed) &&
+            !s->dc_used.exchange(true, std::memory_order_relaxed))
+            logger::write("RFXDECENSOR bind src=%llx ps=%016llx", (unsigned long long)pso,
+                (unsigned long long)s->ps.load(std::memory_order_relaxed));
+        return v;
+    }
     uint64_t exp = 0;
     if (v == 0 && s->dc.compare_exchange_strong(exp, 1, std::memory_order_acq_rel)) RfxDecensorQueue(dev, pso);
     return 0;
@@ -164,21 +156,15 @@ void PsoSetDecensorVariant(uint64_t pso, uint64_t variant)
 {
     if (PsoSlot* s = PsoSlotOf(pso, false)) s->dc.store(variant ? variant : 1, std::memory_order_release);
 }
+// The pinned Mod claim can also supply evidence for a color pass. Keep it per
+// PSO: a shared pixel shader must not enable a shadow or non-color pipeline.
 void PsoNoteCharacterDraw(uint64_t pso)
 {
-    PsoSlot* s = PsoSlotOf(pso, false);
-    if (!s) return;
-    const uint64_t ps = s->ps.load(std::memory_order_acquire);
-    if (!ps || s->chr.load(std::memory_order_acquire)) return;
-    std::lock_guard l(g_char_ps_mtx);
-    if (g_char_ps.insert(ps).second) {
-        g_char_ps_gen.fetch_add(1, std::memory_order_acq_rel);
-        if (g_debug)
-            logger::write("DECENSOR-CHAR ps=%016llx: drew a character -- decensored from its next bind (%zu character pixel shader(s))",
-                (unsigned long long)ps, g_char_ps.size());
+    if (PsoSlot* s = PsoSlotOf(pso, false)) {
+        auto expected = NativeFade::color;
+        if (s->dc_candidate.load(std::memory_order_relaxed) == expected)
+            s->dc_candidate.compare_exchange_strong(expected, NativeFade::candidate, std::memory_order_release);
     }
-    s->chr.store(true, std::memory_order_release);
-    s->chrg.store(g_char_ps_gen.load(std::memory_order_acquire), std::memory_order_release);
 }
 uint64_t PsoUidVariant(device* dev, uint64_t pso, uint32_t target)
 {
@@ -304,6 +290,8 @@ void on_init_pipeline(device* dev, pipeline_layout layout, uint32_t subobject_co
     size_t      ps_size = 0;
     const void* cs_code = nullptr;
     size_t      cs_size = 0;
+    unsigned    color_targets = 0;
+    bool        has_depth = false;
     for (uint32_t i = 0; i < subobject_count; ++i) {
         if (subobjects[i].type == pipeline_subobject_type::vertex_shader) {
             auto shader = static_cast<const shader_desc*>(subobjects[i].data);
@@ -333,6 +321,14 @@ void on_init_pipeline(device* dev, pipeline_layout layout, uint32_t subobject_co
             auto shader = static_cast<const shader_desc*>(subobjects[i].data);
             if (shader && shader->code_size > 0) gs_hash = HashShader(shader->code, shader->code_size);
         }
+        if (subobjects[i].type == pipeline_subobject_type::render_target_formats && subobjects[i].data) {
+            const auto* formats = static_cast<const format*>(subobjects[i].data);
+            for (uint32_t k = 0; k < subobjects[i].count; ++k)
+                color_targets += formats[k] != format::unknown;
+        }
+        if (subobjects[i].type == pipeline_subobject_type::depth_stencil_format &&
+            subobjects[i].count && subobjects[i].data)
+            has_depth = *static_cast<const format*>(subobjects[i].data) != format::unknown;
         if (subobjects[i].type == pipeline_subobject_type::input_layout) {
             auto elems = static_cast<const input_element*>(subobjects[i].data);
             if (elems && subobjects[i].count) {
@@ -414,13 +410,14 @@ void on_init_pipeline(device* dev, pipeline_layout layout, uint32_t subobject_co
             s->text.store(text, std::memory_order_release);
             s->uc.store(0, std::memory_order_release);
             s->ucz.store(0, std::memory_order_release);
-            s->chr.store(false, std::memory_order_release);
-            s->chrg.store(0, std::memory_order_release);
+            s->dc_candidate.store(NativeFade::excluded, std::memory_order_release);
+            s->dc_used.store(false, std::memory_order_release);
             if (vs_hash) s->vc.store(vs_hash, std::memory_order_release);
             if (cs_hash) s->vc.store(cs_hash, std::memory_order_release);
             if (ps_hash) s->ps.store(ps_hash, std::memory_order_release);
             if (gs_hash) s->gs.store(gs_hash, std::memory_order_release);
         }
+    bool skeletal_palette = false;
     { // the cull mode, for A8 (a mod's outline shell is its front-culling pass)
         const rasterizer_desc* rs = nullptr;
         for (uint32_t i = 0; i < subobject_count; ++i)
@@ -440,6 +437,7 @@ void on_init_pipeline(device* dev, pipeline_layout layout, uint32_t subobject_co
         if (ok)
             for (const DxilCbuf& c : cbs)
                 if (c.space == 0 && c.reg < 16) by_reg[c.reg] = c.bytes;
+        skeletal_palette = by_reg[4] == kBonesCbufferBytes;
         {
             std::lock_guard lock(g_addon_mutex);
             if (ok)
@@ -462,7 +460,14 @@ void on_init_pipeline(device* dev, pipeline_layout layout, uint32_t subobject_co
         }
     }
 
-    if (vs_hash && ps_hash) PsoCloneStore(pipeline.handle, layout, subobject_count, subobjects);
+    if (vs_hash && ps_hash) {
+        PsoCloneStore(pipeline.handle, layout, subobject_count, subobjects);
+        if (!text && color_targets && has_depth)
+            if (PsoSlot* s = PsoSlotOf(pipeline.handle, false))
+                s->dc_candidate.store(wwmi::rfx_decensor::NativeCameraFadeCandidate(
+                    true, color_targets, has_depth, skeletal_palette) ? NativeFade::candidate : NativeFade::color,
+                    std::memory_order_release);
+    }
     else {
         RtNoteUnpairedProgramPso(pipeline.handle, layout.handle, subobject_count, subobjects);
         if (vs_hash && dev && dev->get_api() == device_api::d3d12)
@@ -490,8 +495,8 @@ void on_destroy_pipeline(device* device, pipeline pipeline)
             s->text.store(false);
             s->uc.store(0);
             s->ucz.store(0);
-            s->chr.store(false);
-            s->chrg.store(0);
+            s->dc_candidate.store(NativeFade::excluded);
+            s->dc_used.store(false);
         }
         std::lock_guard lock(g_addon_mutex);
         g_pipeline_ps_regs.erase(pipeline.handle);

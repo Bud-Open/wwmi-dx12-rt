@@ -41,6 +41,23 @@ class RfxDecensorPolicyTests(unittest.TestCase):
         self.assertIn("0x404A7DD040000000", dxil)
         self.assertIn("0xBFC3333340000000", dxil)
 
+    def test_native_camera_fade_is_reachable_without_mod_claim(self):
+        addon = ROOT / "source/main/reshade_addon"
+        pipeline = (addon / "hooks/pipeline_hooks.cpp").read_text(encoding="utf-8")
+        bind = (addon / "hooks/cmd_bind_hooks.cpp").read_text(encoding="utf-8")
+        patch = (addon / "rabbitfx/rfx_dxil.cpp").read_text(encoding="utf-8")
+        init = pipeline.split("void on_init_pipeline(", 1)[1].split("void on_destroy_pipeline(", 1)[0]
+        self.assertIn("NativeCameraFadeCandidate(", init)
+        self.assertIn("s->dc_candidate.store(", init)
+        self.assertIn("RfxDecensorQueue(dev, pso)", pipeline)
+        self.assertNotIn("PsoCharacterPs", pipeline)
+        self.assertIn("g_decensor && !addon_dis", bind)
+        self.assertIn("v = PsoDecensorVariant(", bind)
+        self.assertIn("SetPipelineState", bind)
+        native = patch.split("if (!spec.inject) {", 1)[1].split("if (res_node < 0)", 1)[0]
+        self.assertIn("NeutralizeBayerDitherOpacityMasks(m.t)", native)
+        self.assertNotIn("Decensor(m,", native)
+
     def test_rfx_cache_store_overwrites_stale_entries_and_hash_tracks_policy(self):
         pso = (ROOT / "source/main/reshade_addon/hooks/pso_world_base.inc").read_text(encoding="utf-8")
         self.assertIn("MOVEFILE_REPLACE_EXISTING", pso)

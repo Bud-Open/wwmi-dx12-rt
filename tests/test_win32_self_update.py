@@ -177,6 +177,65 @@ class Win32SelfUpdateWineTests(unittest.TestCase):
             self.assertNotIn("versions\\", rs_rb)
             self.assertIn("PresetPath=UserPreset.ini", rs_rb)
 
+    def test_wine_check_update_renders_localized_release_notes(self) -> None:
+        pkg = load_package_release()
+        with tempfile.TemporaryDirectory(prefix="wwmi-win-notes-") as tmp:
+            case = Path(tmp)
+            wp = case / "wineprefix"
+            wp.mkdir()
+            base = populate_win_release_dir(case / "InstallRoot", "v1.0.9", "11111111" * 5, b"WIN_HOST_V109")
+            exe = base / "WWMI-DX12-RT-Setup.exe"
+            shutil.copy2(SETUP_EXE, exe)
+
+            rel10 = populate_win_release_dir(case / "pkg/WWMI-DX12-RT-win64", "v1.0.10", "44444444" * 5, b"WIN_HOST_V1010")
+            zip10 = case / "WWMI-DX12-RT-win64.zip"
+            pkg.make_zip(rel10, zip10)
+            manifest10 = pkg.build_update_manifest(
+                {"version": "v1.0.10", "repository_commit": "44444444" * 5},
+                {"win-x64": pkg.build_asset_manifest_entry(rel10, zip10, "zip")},
+                notes_zh="- 新增双语更新说明展示\n- 支持长更新日志自动滚动",
+                notes_en="- Show bilingual changelog in update prompt\n- Scroll long release notes cleanly",
+            )
+            mpath = case / "update-manifest.json"
+            pkg.write_update_manifest(manifest10, mpath)
+
+            # 1. Chinese CLI check-update shows Chinese notes
+            r_zh = self.run_setup(exe, [
+                "--cli", "check-update", "--lang", "zh",
+                "--manifest", to_wine_path(mpath),
+            ], wp)
+            self.assertEqual(r_zh.returncode, 0, r_zh.stdout + r_zh.stderr)
+            self.assertIn("更新内容：", r_zh.stdout)
+            self.assertIn("新增双语更新说明展示", r_zh.stdout)
+            self.assertNotIn("Show bilingual changelog", r_zh.stdout)
+
+            # 2. English CLI check-update shows English notes with ZERO Chinese characters leaked
+            r_en = self.run_setup(exe, [
+                "--cli", "check-update", "--lang", "en",
+                "--manifest", to_wine_path(mpath),
+            ], wp)
+            self.assertEqual(r_en.returncode, 0, r_en.stdout + r_en.stderr)
+            self.assertIn("What's New:", r_en.stdout)
+            self.assertIn("Show bilingual changelog in update prompt", r_en.stdout)
+            self.assertFalse(
+                any("\u4e00" <= ch <= "\u9fff" for ch in r_en.stdout),
+                f"Chinese characters leaked in English check-update output:\n{r_en.stdout}",
+            )
+
+            # 3. Legacy manifest without notes_zh / notes_en still parses cleanly
+            legacy_m = dict(manifest10)
+            legacy_m.pop("notes_zh", None)
+            legacy_m.pop("notes_en", None)
+            legacy_path = case / "legacy-manifest.json"
+            pkg.write_update_manifest(legacy_m, legacy_path)
+            r_leg = self.run_setup(exe, [
+                "--cli", "check-update", "--lang", "en",
+                "--manifest", to_wine_path(legacy_path),
+            ], wp)
+            self.assertEqual(r_leg.returncode, 0, r_leg.stdout + r_leg.stderr)
+            self.assertNotIn("What's New:", r_leg.stdout)
+            self.assertIn("A newer version is available!", r_leg.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

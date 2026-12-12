@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import json
+import re
 import subprocess
 import shutil
 import sys
@@ -309,10 +310,98 @@ def build_asset_manifest_entry(
     }
 
 
+_SKIP_NOTE_HEADINGS = (
+    "sha256",
+    "checksum",
+    "download",
+    "install",
+    "upgrade",
+    "assets",
+    "校验",
+    "下载",
+    "安装",
+    "升级说明",
+    "三件套",
+)
+
+
+def _strip_inline_markdown(line: str) -> str:
+    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", line)
+    s = re.sub(r"\*\*([^*]+)\*\*", r"\1", s)
+    s = re.sub(r"__([^_]+)__", r"\1", s)
+    s = s.replace("`", "")
+    return s.strip()
+
+
+def _clean_markdown_notes_block(block: str) -> str:
+    out_lines: list[str] = []
+    skip_section = False
+    for raw in block.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        stripped = raw.strip()
+        if not stripped:
+            if not skip_section and out_lines and out_lines[-1] != "":
+                out_lines.append("")
+            continue
+        if stripped.startswith("#"):
+            heading = _strip_inline_markdown(stripped.lstrip("#").strip())
+            low = heading.lower()
+            if any(tok in low for tok in _SKIP_NOTE_HEADINGS):
+                skip_section = True
+                continue
+            skip_section = False
+            # Skip top-level version title (e.g. "## v1.0.10 What's New" / "## v1.0.10 更新内容")
+            if stripped.startswith("## ") or stripped.startswith("# "):
+                continue
+            if heading:
+                out_lines.append(heading)
+            continue
+        if skip_section:
+            continue
+        if stripped.startswith(("- ", "* ", "• ")):
+            item = _strip_inline_markdown(stripped[2:].strip())
+            if item:
+                out_lines.append(f"- {item}")
+        else:
+            cleaned = _strip_inline_markdown(stripped)
+            if cleaned:
+                out_lines.append(cleaned)
+    return core.normalize_release_notes("\n".join(out_lines))
+
+
+def parse_bilingual_notes_markdown(text: str) -> tuple[str, str]:
+    """Split a bilingual GitHub Release Markdown document into (notes_zh, notes_en) plain text."""
+    norm = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not norm:
+        return "", ""
+    sections = [seg.strip() for seg in re.split(r"(?m)^\s*---+\s*$", norm) if seg.strip()]
+    if len(sections) == 1:
+        # Fallback: split on level-2 headings if no horizontal rule separator was used.
+        parts = [seg.strip() for seg in re.split(r"(?m)(?=^##\s+)", norm) if seg.strip()]
+        if len(parts) > 1:
+            sections = parts
+    zh_blocks: list[str] = []
+    en_blocks: list[str] = []
+    for sec in sections:
+        cleaned = _clean_markdown_notes_block(sec)
+        if not cleaned:
+            continue
+        cjk_count = sum(1 for ch in cleaned if "\u4e00" <= ch <= "\u9fff")
+        if cjk_count >= 4:
+            zh_blocks.append(cleaned)
+        else:
+            en_blocks.append(cleaned)
+    return (
+        core.normalize_release_notes("\n\n".join(zh_blocks)),
+        core.normalize_release_notes("\n\n".join(en_blocks)),
+    )
+
+
 def build_update_manifest(
     prov_obj: dict,
     assets: dict[str, dict],
     published_at: str | None = None,
+    notes_zh: str | None = None,
+    notes_en: str | None = None,
 ) -> dict:
     version = str(prov_obj.get("version") or "dev").strip() or "dev"
     commit = str(prov_obj.get("repository_commit") or "").strip()
@@ -322,7 +411,7 @@ def build_update_manifest(
         if core.parse_semver(version) is not None
         else core.GITHUB_FALLBACK_RELEASE_URL
     )
-    return {
+    manifest: dict = {
         "schema_version": 1,
         "min_updater_protocol": 1,
         "repo": "Bud-Open/wwmi-dx12-rt",
@@ -330,8 +419,15 @@ def build_update_manifest(
         "commit": commit,
         "published_at": pub,
         "release_url": release_url,
-        "assets": assets,
     }
+    clean_zh = core.normalize_release_notes(notes_zh) if notes_zh else ""
+    clean_en = core.normalize_release_notes(notes_en) if notes_en else ""
+    if clean_zh:
+        manifest["notes_zh"] = clean_zh
+    if clean_en:
+        manifest["notes_en"] = clean_en
+    manifest["assets"] = assets
+    return manifest
 
 
 def write_update_manifest(manifest: dict, out_path: Path) -> Path:
@@ -408,6 +504,31 @@ def main() -> int:
         default=None,
         help="Explicit release version (e.g. v1.0.5); defaults to exact git tag or dev-<short_sha>",
     )
+    ap.add_argument(
+        "--notes-file",
+        default=None,
+        help="Optional bilingual Markdown release notes file (auto-split into notes_zh / notes_en in update-manifest.json)",
+    )
+    ap.add_argument(
+        "--notes-zh",
+        default=None,
+        help="Optional Simplified Chinese release notes text for update-manifest.json",
+    )
+    ap.add_argument(
+        "--notes-en",
+        default=None,
+        help="Optional English release notes text for update-manifest.json",
+    )
+    ap.add_argument(
+        "--notes-zh-file",
+        default=None,
+        help="Optional UTF-8 file containing Simplified Chinese release notes for update-manifest.json",
+    )
+    ap.add_argument(
+        "--notes-en-file",
+        default=None,
+        help="Optional UTF-8 file containing English release notes for update-manifest.json",
+    )
     args = ap.parse_args()
     target = ("all" if sys.platform.startswith("linux") else "win64") if args.target == "auto" else args.target
     build_win = target in ("all", "win64")
@@ -479,7 +600,22 @@ def main() -> int:
     if built_archives:
         sums_path = write_sha256sums(built_archives, dist_base / "SHA256SUMS.txt")
         print(f"  [SHA256]  {sums_path}")
-        manifest_obj = build_update_manifest(prov_obj, manifest_assets)
+        notes_zh, notes_en = "", ""
+        if args.notes_file:
+            notes_zh, notes_en = parse_bilingual_notes_markdown(
+                Path(args.notes_file).read_text(encoding="utf-8")
+            )
+        if args.notes_zh_file:
+            notes_zh = Path(args.notes_zh_file).read_text(encoding="utf-8")
+        if args.notes_en_file:
+            notes_en = Path(args.notes_en_file).read_text(encoding="utf-8")
+        if args.notes_zh is not None:
+            notes_zh = args.notes_zh
+        if args.notes_en is not None:
+            notes_en = args.notes_en
+        manifest_obj = build_update_manifest(
+            prov_obj, manifest_assets, notes_zh=notes_zh, notes_en=notes_en
+        )
         manifest_path = write_update_manifest(manifest_obj, dist_base / "update-manifest.json")
         print(f"  [Manifest] {manifest_path}")
     return 0

@@ -307,6 +307,13 @@ def format_update_check_text(info: dict) -> str:
             "  状态：当前已是最新版本。",
             "  Status: You are already on the latest release.",
         ))
+    notes = core.select_localized_release_notes(info.get("notes_zh"), info.get("notes_en")) or (
+        str(info.get("release_notes") or "").strip()
+    )
+    if notes:
+        lines.append(f"  {core.tr('更新内容', 'What\'s New     ')} :")
+        for nline in notes.splitlines():
+            lines.append(f"    {nline}" if nline else "")
     if info.get("asset_name"):
         lines.append(f"  {core.tr('推荐压缩包', 'Package Asset  ')} : {info['asset_name']}")
     if info.get("asset_digest"):
@@ -347,6 +354,12 @@ def _run_self_update(args: argparse.Namespace, *, manifest_info: dict | None = N
             pct = int(done * 100 / total)
             print(f"\r{core.tr('正在下载更新包', 'Downloading update')}: {pct}% ({done / (1024 * 1024):.1f}/{total / (1024 * 1024):.1f} MB)", end="", file=sys.stderr, flush=True)
 
+    if not dry_run and manifest_info is not None:
+        notes = core.select_localized_release_notes(
+            manifest_info.get("notes_zh"), manifest_info.get("notes_en")
+        ) or str(manifest_info.get("release_notes") or "").strip()
+        if notes:
+            print(f"{core.tr('本次更新内容：', 'What\'s new in this release:')}\n{notes}\n", file=sys.stderr)
     res = core.perform_self_update(
         base_root,
         platform_kind=p_kind,
@@ -509,9 +522,15 @@ def cmd_gui(args: argparse.Namespace) -> int:
             cand_info = core.check_latest_release(eff_ver, "windows" if sys.platform == "win32" else "linux-proton", timeout=2.5)
             if cand_info.get("update_available"):
                 auto_update_info = cand_info
+                first_note = core.first_release_note_line(
+                    core.select_localized_release_notes(cand_info.get("notes_zh"), cand_info.get("notes_en"))
+                    or cand_info.get("release_notes"),
+                    max_chars=72,
+                )
+                note_suffix = f"\n  · {first_note}" if first_note else ""
                 auto_update_banner = core.tr(
-                    f"[发现新版本] {eff_ver} -> {cand_info['latest_version']}（可直接在下方一键无感升级）\n",
-                    f"[Update Available] {eff_ver} -> {cand_info['latest_version']} (select Update below for one-click upgrade)\n",
+                    f"[发现新版本] {eff_ver} -> {cand_info['latest_version']}（可直接在下方一键无感升级）{note_suffix}\n",
+                    f"[Update Available] {eff_ver} -> {cand_info['latest_version']} (select Update below for one-click upgrade){note_suffix}\n",
                 )
         except Exception:
             pass
@@ -630,6 +649,13 @@ def cmd_gui(args: argparse.Namespace) -> int:
             if act == "update":
                 info = auto_update_info or core.check_latest_release(_current_effective_version(base_root), "windows" if sys.platform == "win32" else "linux-proton")
                 if info.get("update_available") and info.get("source") == "manifest" and not info.get("requires_manual_upgrade"):
+                    confirm_msg = format_update_check_text(info) + core.tr(
+                        "\n\n确认立即下载并原地无感升级？",
+                        "\n\nProceed with verified in-app download and upgrade now?",
+                    )
+                    ans = subprocess.run([kdialog, "--yesno", confirm_msg])
+                    if ans.returncode != 0:
+                        return 0
                     args.dry_run = False
                     rc, msg = _run_self_update(args, manifest_info=info)
                     subprocess.run([kdialog, "--error" if rc else "--msgbox", msg])
@@ -708,6 +734,13 @@ def cmd_gui(args: argparse.Namespace) -> int:
             if act == "update":
                 info = auto_update_info or core.check_latest_release(_current_effective_version(base_root), "windows" if sys.platform == "win32" else "linux-proton")
                 if info.get("update_available") and info.get("source") == "manifest" and not info.get("requires_manual_upgrade"):
+                    confirm_msg = format_update_check_text(info) + core.tr(
+                        "\n\n确认立即下载并原地无感升级？",
+                        "\n\nProceed with verified in-app download and upgrade now?",
+                    )
+                    ans = subprocess.run([zenity, "--question", f"--text={confirm_msg}"])
+                    if ans.returncode != 0:
+                        return 0
                     args.dry_run = False
                     rc, msg = _run_self_update(args, manifest_info=info)
                     subprocess.run([zenity, "--error" if rc else "--info", f"--text={msg}"])

@@ -128,12 +128,25 @@ void TestScreenWipeOnlyShaderUntouched()
     assert(ir == before);
 }
 
+void TestNativeCameraFadeCandidates()
+{
+    using wwmi::rfx_decensor::NativeCameraFadeCandidate;
+    // Deferred colors can carry a compute-skinned stock mesh without a VS palette.
+    static_assert(NativeCameraFadeCandidate(true, 7, true, false));
+    static_assert(NativeCameraFadeCandidate(true, 1, true, true));
+    static_assert(!NativeCameraFadeCandidate(true, 1, true, false));
+    static_assert(!NativeCameraFadeCandidate(true, 0, true, true)); // depth/shadows
+    static_assert(!NativeCameraFadeCandidate(true, 7, false, true)); // postFX
+    static_assert(!NativeCameraFadeCandidate(false, 7, true, true)); // no drawable VS/PS
+}
+
 } // namespace
 
 int main()
 {
     TestDualBayerNeutralizesCameraVolumeAndCameraScalar();
     TestScreenWipeOnlyShaderUntouched();
+    TestNativeCameraFadeCandidates();
     std::cout << "OK\n";
     return 0;
 }

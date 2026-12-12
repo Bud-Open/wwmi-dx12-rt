@@ -28,6 +28,15 @@
 
 namespace wwmi::rfx_decensor {
 
+// The native path scans drawable GBuffer PSOs and color PSOs with the existing
+// skeletal-palette proof. The shader must still prove a Bayer camera-fade chain.
+constexpr bool NativeCameraFadeCandidate(bool vertex_and_pixel, unsigned color_targets,
+    bool has_depth, bool skeletal_palette) noexcept
+{
+    return vertex_and_pixel && has_depth && color_targets != 0 &&
+        (color_targets >= 4 || skeletal_palette);
+}
+
 struct BayerDitherPatchResult {
     unsigned camera_volume_neutralized = 0;
     unsigned camera_scalar_neutralized = 0;

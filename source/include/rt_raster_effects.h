@@ -29,7 +29,7 @@ struct RtRasterEffects {
     RtEffect coverage{}, uav{}, stream_output{}, queries{}, predication{};
     bool pixel_depth = false, pixel_coverage = false, pixel_stencil_ref = false;
 };
-RtRasterEffects RtReadRasterEffects(uint64_t pipeline, uint8_t attached, bool om_known, bool dsv);
+RtRasterEffects RtReadRasterEffects(uint64_t pipeline, uint8_t attached, bool om_known, bool dsv, uint64_t expected_layout = 0);
 
 enum class RtDrawExecution : uint8_t {
     Unrelated, NativeSelected, PrivateRecorded, HiddenSelected, PlanViolation

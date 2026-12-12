@@ -97,6 +97,52 @@ class ReleaseManifestTests(unittest.TestCase):
             self.assertEqual(manifest_lin_map, tar_map)
             exec_entries = {f["path"] for f in l["files"] if f.get("executable")}
             self.assertEqual(exec_entries, {"wwmi-dx12-setup"})
+            self.assertNotIn("notes_zh", parsed)
+            self.assertNotIn("notes_en", parsed)
+
+    def test_bilingual_release_notes_emission_and_markdown_splitting(self) -> None:
+        pkg = load_package_release()
+        md = """\
+## v1.0.10 What's New
+
+- **Update Changelog**: Show localized `What's New` notes inside the installer.
+- Fixed [issue #3](https://github.com/Bud-Open/wwmi-dx12-rt/issues/3) in non-RT mode.
+
+### Checksums
+- `abc123 WWMI-DX12-RT-win64.zip`
+
+---
+
+## v1.0.10 更新内容
+
+- **更新说明预览**：安装器提示有更新时直接展示本次中英双语更新内容。
+- 修复关光追模式下部分角色皮肤缺失与贴图异常。
+
+### 下载与安装
+- 请前往 Releases 下载。
+"""
+        notes_zh, notes_en = pkg.parse_bilingual_notes_markdown(md)
+        self.assertIn("更新说明预览", notes_zh)
+        self.assertIn("修复关光追模式下", notes_zh)
+        self.assertNotIn("下载与安装", notes_zh)
+        self.assertNotIn("**", notes_zh)
+
+        self.assertIn("Update Changelog: Show localized What's New notes", notes_en)
+        self.assertIn("Fixed issue #3 in non-RT mode.", notes_en)
+        self.assertNotIn("Checksums", notes_en)
+        self.assertNotIn("https://", notes_en)
+
+        manifest = pkg.build_update_manifest(
+            {"version": "v1.0.10", "repository_commit": "b" * 40},
+            {},
+            published_at="2026-12-08T10:00:00Z",
+            notes_zh=notes_zh,
+            notes_en=notes_en,
+        )
+        self.assertEqual(manifest["schema_version"], 1)
+        self.assertEqual(manifest["min_updater_protocol"], 1)
+        self.assertEqual(manifest["notes_zh"], notes_zh)
+        self.assertEqual(manifest["notes_en"], notes_en)
 
 
 if __name__ == "__main__":

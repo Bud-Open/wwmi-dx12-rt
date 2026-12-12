@@ -356,6 +356,66 @@ class SelfUpdateTests(unittest.TestCase):
         self.assertEqual((self.win64 / "dxgi.dll").read_bytes(), b"HOST_V105")
         self.assertEqual((self.base_root / "lib/wine-filename-utf8.so").read_bytes(), b"SHIM_V105")
 
+    def test_release_notes_parsing_localization_sanitization_and_cli_formatting(self) -> None:
+        pkg = load_package_release()
+        rel_dir = populate_release_dir(self.case / "notes-v1.0.10", "v1.0.10", "33333333" * 5, b"HOST_V1010")
+        tar_path = self.case / "WWMI-DX12-RT-linux.tar.gz"
+        pkg.make_targz(rel_dir, tar_path)
+        asset_entry = pkg.build_asset_manifest_entry(rel_dir, tar_path, "tar.gz", {"wwmi-dx12-setup"})
+
+        manifest = pkg.build_update_manifest(
+            {"version": "v1.0.10", "repository_commit": "33333333" * 5},
+            {"linux-x64": asset_entry},
+            notes_zh="- 修复贴图错位\r\n- 新增更新说明展示\x07",
+            notes_en="- Fix texture mismatch\r\n- Show changelog inside setup",
+        )
+
+        spec = importlib.util.spec_from_file_location("wwmi_setup_notes_test", ROOT / "scripts/wwmi-dx12-setup.py")
+        assert spec and spec.loader
+        setup_cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(setup_cli)
+
+        # Chinese locale picks notes_zh and strips control characters
+        with mock.patch.dict("os.environ", {"WWMI_SETUP_LANG": "zh"}):
+            info_zh = core.parse_update_manifest(manifest, "v1.0.9", "linux-proton")
+            self.assertEqual(info_zh["release_notes"], "- 修复贴图错位\n- 新增更新说明展示")
+            self.assertEqual(core.first_release_note_line(info_zh["release_notes"]), "修复贴图错位")
+            txt_zh = setup_cli.format_update_check_text(info_zh)
+            self.assertIn("更新内容", txt_zh)
+            self.assertIn("修复贴图错位", txt_zh)
+
+        # English locale picks notes_en with zero Chinese characters leaked
+        with mock.patch.dict("os.environ", {"WWMI_SETUP_LANG": "en"}):
+            info_en = core.parse_update_manifest(manifest, "v1.0.9", "linux-proton")
+            self.assertEqual(info_en["release_notes"], "- Fix texture mismatch\n- Show changelog inside setup")
+            self.assertEqual(core.first_release_note_line(info_en["release_notes"]), "Fix texture mismatch")
+            txt_en = setup_cli.format_update_check_text(info_en)
+            self.assertIn("What's New", txt_en)
+            self.assertIn("Fix texture mismatch", txt_en)
+            self.assertFalse(any("\u4e00" <= ch <= "\u9fff" for ch in txt_en), f"Chinese leaked in EN output:\n{txt_en}")
+
+        # Single-language fallback: only notes_en present -> zh UI falls back to notes_en
+        manifest_en_only = dict(manifest)
+        manifest_en_only.pop("notes_zh", None)
+        with mock.patch.dict("os.environ", {"WWMI_SETUP_LANG": "zh"}):
+            info_fb = core.parse_update_manifest(manifest_en_only, "v1.0.9", "linux-proton")
+            self.assertEqual(info_fb["release_notes"], "- Fix texture mismatch\n- Show changelog inside setup")
+
+        # Backward compatibility: legacy manifest without notes_zh/notes_en
+        manifest_legacy = dict(manifest)
+        manifest_legacy.pop("notes_zh", None)
+        manifest_legacy.pop("notes_en", None)
+        info_leg = core.parse_update_manifest(manifest_legacy, "v1.0.9", "linux-proton")
+        self.assertEqual(info_leg["release_notes"], "")
+
+        # Overlong notes are bounded cleanly; non-string notes rejected
+        long_norm = core.normalize_release_notes("a" * (core.MAX_RELEASE_NOTES_CHARS + 500))
+        self.assertEqual(len(long_norm), core.MAX_RELEASE_NOTES_CHARS)
+        self.assertTrue(long_norm.endswith("..."))
+        manifest_bad = dict(manifest, notes_en=["not", "a", "string"])
+        with self.assertRaises(ValueError):
+            core.parse_update_manifest(manifest_bad, "v1.0.9", "linux-proton")
+
 
 if __name__ == "__main__":
     unittest.main()

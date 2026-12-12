@@ -841,6 +841,16 @@ void SaveAutoCheckPref(const fs::path& base_root, bool enabled)
     AtomicWrite(SetupPrefsPath(base_root), json);
 }
 
+struct UserEngineLodGuard {
+    bool present = false;
+    fs::path path;
+    std::string action;
+    std::string section;
+    std::string key;
+    std::string value;
+    bool created_section = false;
+};
+
 struct LedgerInfo {
     enum class State { Missing, Installed, Installing, RollingBack, Uninstalled };
     State state = State::Missing;
@@ -864,6 +874,7 @@ struct LedgerInfo {
     std::string previous_slot;
     std::string previous_version;
     std::string previous_commit;
+    UserEngineLodGuard user_engine_lod_guard;
 
     bool active() const { return state == State::Installed || state == State::Installing || state == State::RollingBack; }
     bool pending() const { return state == State::Installing || state == State::RollingBack; }
@@ -937,6 +948,27 @@ LedgerInfo ReadLedger(const fs::path& base_root)
         }
         if (auto it = json.fields.find("previous_commit"); it != json.fields.end() && it->second.type == ledger_json::Value::Type::String) {
             info.previous_commit = it->second.text;
+        }
+        if (auto it = json.fields.find("user_engine_lod_guard"); it != json.fields.end() && it->second.type != ledger_json::Value::Type::Null) {
+            if (it->second.type != ledger_json::Value::Type::Object)
+                throw std::runtime_error("invalid user_engine_lod_guard object");
+            const auto& g = it->second;
+            UserEngineLodGuard parsed;
+            parsed.present = true;
+            parsed.action = g.at("action").string();
+            if (parsed.action != "created" && parsed.action != "appended_key" && parsed.action != "untouched")
+                throw std::runtime_error("invalid user_engine_lod_guard action");
+            parsed.path = LedgerAbsolutePath(g.at("path"));
+            parsed.section = g.at("section").string();
+            parsed.key = g.at("key").string();
+            parsed.value = g.at("value").string();
+            if (parsed.section.empty() || parsed.key.empty() || parsed.value.empty())
+                throw std::runtime_error("invalid user_engine_lod_guard fields");
+            const auto& cs = g.at("created_section");
+            if (cs.type != ledger_json::Value::Type::Other || (cs.text != "true" && cs.text != "false"))
+                throw std::runtime_error("invalid user_engine_lod_guard created_section");
+            parsed.created_section = (cs.text == "true");
+            info.user_engine_lod_guard = std::move(parsed);
         }
         if (info.active()) {
             const auto& records = json.at("win64_files");
@@ -2350,6 +2382,242 @@ fs::path ResolveFolderActiveHostDll(const fs::path& folder, const LedgerInfo& le
     return folder / L"host\\ReShade64-game-forward.dll";
 }
 
+void AppendUserEngineLodGuardJson(std::ostringstream& out, const UserEngineLodGuard& g)
+{
+    if (!g.present) return;
+    out << ",\n  \"user_engine_lod_guard\": {\n"
+        << "    \"path\": \"" << JsonEscape(g.path.wstring()) << "\",\n"
+        << "    \"action\": \"" << JsonEscape(Utf8ToWide(g.action)) << "\",\n"
+        << "    \"section\": \"" << JsonEscape(Utf8ToWide(g.section)) << "\",\n"
+        << "    \"key\": \"" << JsonEscape(Utf8ToWide(g.key)) << "\",\n"
+        << "    \"value\": \"" << JsonEscape(Utf8ToWide(g.value)) << "\",\n"
+        << "    \"created_section\": " << (g.created_section ? "true" : "false") << "\n"
+        << "  }";
+}
+
+fs::path UserEngineIniPath(const fs::path& win64)
+{
+    if (LowerAscii(WideToUtf8(win64.filename().wstring())) != "win64") return {};
+    const fs::path bin_dir = win64.parent_path();
+    if (LowerAscii(WideToUtf8(bin_dir.filename().wstring())) != "binaries") return {};
+    const fs::path client_dir = bin_dir.parent_path();
+    if (client_dir.empty()) return {};
+    const DWORD c_attrs = GetFileAttributesW(client_dir.c_str());
+    if (c_attrs == INVALID_FILE_ATTRIBUTES || !(c_attrs & FILE_ATTRIBUTE_DIRECTORY) || (c_attrs & FILE_ATTRIBUTE_REPARSE_POINT))
+        return {};
+    const fs::path config_dir = client_dir / L"Config";
+    const DWORD cfg_attrs = GetFileAttributesW(config_dir.c_str());
+    if (cfg_attrs != INVALID_FILE_ATTRIBUTES && (!(cfg_attrs & FILE_ATTRIBUTE_DIRECTORY) || (cfg_attrs & FILE_ATTRIBUTE_REPARSE_POINT)))
+        return {};
+    const fs::path target = config_dir / L"UserEngine.ini";
+    const DWORD t_attrs = GetFileAttributesW(target.c_str());
+    if (t_attrs != INVALID_FILE_ATTRIBUTES && (t_attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)))
+        return {};
+    return target;
+}
+
+static std::vector<std::string> SplitIniLines(const std::string& body)
+{
+    std::vector<std::string> lines;
+    size_t pos = 0;
+    while (pos < body.size()) {
+        size_t nl = body.find('\n', pos);
+        if (nl == std::string::npos) {
+            std::string line = body.substr(pos);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            lines.push_back(std::move(line));
+            break;
+        }
+        std::string line = body.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(std::move(line));
+        pos = nl + 1;
+    }
+    return lines;
+}
+
+static bool ParseIniLineSimple(const std::string& line, std::string& out_sec, std::string& out_key, std::string& out_val)
+{
+    out_sec.clear();
+    out_key.clear();
+    out_val.clear();
+    const std::string s = TrimAscii(line);
+    if (s.empty() || s[0] == ';' || s[0] == '#') return false;
+    if (s.size() >= 2 && s.front() == '[' && s.back() == ']') {
+        out_sec = TrimAscii(s.substr(1, s.size() - 2));
+        return true;
+    }
+    const size_t eq = s.find('=');
+    if (eq != std::string::npos) {
+        out_key = TrimAscii(s.substr(0, eq));
+        out_val = TrimAscii(s.substr(eq + 1));
+        return true;
+    }
+    return false;
+}
+
+UserEngineLodGuard ApplyUserEngineLodGuard(const fs::path& win64, const UserEngineLodGuard& inherited)
+{
+    static const std::string kSection = "ConsoleVariables";
+    static const std::string kKey = "r.Kuro.SkeletalMesh.DistanceLODBaseFOV";
+    static const std::string kValue = "165";
+
+    const fs::path target = UserEngineIniPath(win64);
+    if (target.empty()) return {};
+
+    const bool inherited_matches = inherited.present &&
+        (inherited.action == "created" || inherited.action == "appended_key") &&
+        SamePath(inherited.path, target);
+
+    if (!RegularFileOrMissing(target)) {
+        std::error_code ec;
+        fs::create_directories(target.parent_path(), ec);
+        const std::string text = "\r\n[" + kSection + "]\r\n" + kKey + "=" + kValue + "\r\n";
+        AtomicWrite(target, text);
+        return UserEngineLodGuard{ true, target, "created", kSection, kKey, kValue, true };
+    }
+
+    const std::string raw = ReadFileChecked(target);
+    const bool has_bom = raw.size() >= 3 && static_cast<unsigned char>(raw[0]) == 0xEF &&
+        static_cast<unsigned char>(raw[1]) == 0xBB && static_cast<unsigned char>(raw[2]) == 0xBF;
+    const std::string body = has_bom ? raw.substr(3) : raw;
+    const std::string eol = (body.find("\r\n") != std::string::npos || body.empty()) ? "\r\n" : "\n";
+    auto lines = SplitIniLines(body);
+
+    const std::string sec_lower = LowerAscii(kSection);
+    const std::string key_lower = LowerAscii(kKey);
+    bool in_target_sec = false;
+    bool found_sec = false;
+    int sec_header_idx = -1;
+    int last_nonblank_in_sec = -1;
+
+    for (int i = 0; i < (int)lines.size(); ++i) {
+        std::string sec, k, v;
+        if (ParseIniLineSimple(lines[i], sec, k, v)) {
+            if (!sec.empty()) {
+                in_target_sec = (LowerAscii(sec) == sec_lower);
+                if (in_target_sec && !found_sec) {
+                    found_sec = true;
+                    sec_header_idx = i;
+                    last_nonblank_in_sec = i;
+                }
+                continue;
+            }
+            if (in_target_sec && !k.empty() && LowerAscii(k) == key_lower) {
+                if (inherited_matches) return inherited;
+                return UserEngineLodGuard{ true, target, "untouched", kSection, kKey, kValue, false };
+            }
+        }
+        if (in_target_sec && !TrimAscii(lines[i]).empty()) last_nonblank_in_sec = i;
+    }
+
+    const std::string entry = kKey + "=" + kValue;
+    bool created_section = false;
+    if (found_sec) {
+        const int insert_at = std::max(sec_header_idx, last_nonblank_in_sec) + 1;
+        lines.insert(lines.begin() + insert_at, entry);
+    } else {
+        if (!lines.empty() && !TrimAscii(lines.back()).empty()) lines.push_back("");
+        lines.push_back("[" + kSection + "]");
+        lines.push_back(entry);
+        created_section = true;
+    }
+
+    std::string out;
+    if (has_bom) out.append("\xEF\xBB\xBF", 3);
+    for (const auto& ln : lines) {
+        out += ln;
+        out += eol;
+    }
+    AtomicWrite(target, out);
+    return UserEngineLodGuard{ true, target, "appended_key", kSection, kKey, kValue, created_section };
+}
+
+void RevertUserEngineLodGuard(const fs::path& win64, const UserEngineLodGuard& guard, const fs::path& base_root)
+{
+    if (!guard.present || (guard.action != "created" && guard.action != "appended_key")) return;
+    const fs::path expected = UserEngineIniPath(win64);
+    if (expected.empty() || !SamePath(guard.path, expected)) return;
+    if (!RegularFileOrMissing(expected)) return;
+
+    const std::string raw = ReadFileChecked(expected);
+    const bool has_bom = raw.size() >= 3 && static_cast<unsigned char>(raw[0]) == 0xEF &&
+        static_cast<unsigned char>(raw[1]) == 0xBB && static_cast<unsigned char>(raw[2]) == 0xBF;
+    const std::string body = has_bom ? raw.substr(3) : raw;
+    const std::string eol = (body.find("\r\n") != std::string::npos) ? "\r\n" : "\n";
+    auto lines = SplitIniLines(body);
+
+    const std::string sec_lower = LowerAscii(guard.section.empty() ? "ConsoleVariables" : guard.section);
+    const std::string key_lower = LowerAscii(guard.key.empty() ? "r.Kuro.SkeletalMesh.DistanceLODBaseFOV" : guard.key);
+    const std::string expected_val = TrimAscii(guard.value.empty() ? "165" : guard.value);
+
+    bool in_sec = false;
+    int sec_start = -1;
+    int sec_end = (int)lines.size();
+    int key_idx = -1;
+    std::string key_val;
+
+    for (int i = 0; i < (int)lines.size(); ++i) {
+        std::string sec, k, v;
+        if (ParseIniLineSimple(lines[i], sec, k, v)) {
+            if (!sec.empty()) {
+                if (in_sec) {
+                    sec_end = i;
+                    in_sec = false;
+                }
+                if (LowerAscii(sec) == sec_lower && sec_start < 0) {
+                    in_sec = true;
+                    sec_start = i;
+                }
+                continue;
+            }
+            if (in_sec && !k.empty() && LowerAscii(k) == key_lower && key_idx < 0) {
+                key_idx = i;
+                key_val = v;
+            }
+        }
+    }
+    if (key_idx < 0 || key_val != expected_val) return;
+
+    lines.erase(lines.begin() + key_idx);
+    if (guard.created_section && sec_start >= 0) {
+        const int adj_end = sec_end - 1;
+        bool body_empty = true;
+        for (int i = sec_start + 1; i < adj_end && i < (int)lines.size(); ++i) {
+            if (!TrimAscii(lines[i]).empty()) {
+                body_empty = false;
+                break;
+            }
+        }
+        if (body_empty) {
+            int del_start = sec_start;
+            if (del_start > 0 && TrimAscii(lines[del_start - 1]).empty()) --del_start;
+            lines.erase(lines.begin() + del_start, lines.begin() + std::min(adj_end, (int)lines.size()));
+        }
+    }
+
+    bool all_blank = true;
+    for (const auto& ln : lines) {
+        if (!TrimAscii(ln).empty()) {
+            all_blank = false;
+            break;
+        }
+    }
+    if (guard.action == "created" && all_blank) {
+        StageFilesToBackup({ expected }, base_root, "uninstall-lod");
+        return;
+    }
+    while (lines.size() >= 2 && TrimAscii(lines.back()).empty() && TrimAscii(lines[lines.size() - 2]).empty())
+        lines.pop_back();
+    std::string out;
+    if (has_bom) out.append("\xEF\xBB\xBF", 3);
+    for (const auto& ln : lines) {
+        out += ln;
+        out += eol;
+    }
+    AtomicWrite(expected, out);
+}
+
 bool PerformInstall(
     const fs::path& raw_game_dir,
     const fs::path& raw_wwmi_dir,
@@ -2609,6 +2877,10 @@ bool PerformInstall(
         }
         const bool had_recovery = !backup_paths[0].empty() || !backup_paths[1].empty();
 
+        UserEngineLodGuard lod_guard;
+        if (old_ledger.user_engine_lod_guard.present) lod_guard = old_ledger.user_engine_lod_guard;
+        else if (verified_owner && verified_owner->ledger.user_engine_lod_guard.present) lod_guard = verified_owner->ledger.user_engine_lod_guard;
+
         auto write_ledger = [&](bool installing) {
             std::ostringstream out;
             out << "{\n  \"schema_version\": 1,\n  \"state\": \"" << (installing ? "installing" : "installed") << "\",\n"
@@ -2649,7 +2921,9 @@ bool PerformInstall(
                 if (installing && !backup_paths[i].empty()) out << ", \"recovery_backup\": \"" << JsonEscape(backup_paths[i].wstring()) << "\"";
                 out << " }";
             }
-            out << "\n  ],\n  \"extra_managed_files\": []\n}\n";
+            out << "\n  ],\n  \"extra_managed_files\": []";
+            AppendUserEngineLodGuardJson(out, lod_guard);
+            out << "\n}\n";
             AtomicWrite(JournalPath(base), out.str());
         };
 
@@ -2729,6 +3003,14 @@ bool PerformInstall(
         }
 
         // ---- Step 3: Commit B ownership and mark A migrated_to (never deleting A) ----
+        try {
+            const auto applied_lod = ApplyUserEngineLodGuard(win64, lod_guard);
+            if (applied_lod.present) lod_guard = applied_lod;
+        } catch (const std::exception& e) {
+            migration_warnings.push_back(g_zh_ui
+                ? (L"未能写入 Client\\Config\\UserEngine.ini LOD0 护航配置（不影响 Mod 启动，但技能拉镜时可能触发低模回退）：" + Utf8ToWide(e.what()))
+                : (L"Could not write Client\\Config\\UserEngine.ini LOD0 guard (Mod still works, but combat camera pull-back may trigger LOD1 fallback): " + Utf8ToWide(e.what())));
+        }
         write_ledger(false);
         if (used_staged_release) ClearStagedReleaseWin(base);
         if (!previous_owner_root.empty()) {
@@ -2953,7 +3235,9 @@ bool SwitchBaseRootSlot(
                 }
                 out << " }";
             }
-            out << "\n  ],\n  \"extra_managed_files\": []\n}\n";
+            out << "\n  ],\n  \"extra_managed_files\": []";
+            AppendUserEngineLodGuardJson(out, led_cur.user_engine_lod_guard);
+            out << "\n}\n";
             AtomicWrite(JournalPath(base), out.str());
         };
 
@@ -3300,7 +3584,9 @@ bool PerformRollback(const fs::path& raw_base, const fs::path& raw_target, std::
                 }
                 out << " }";
             }
-            out << "\n  ],\n  \"extra_managed_files\": []\n}\n";
+            out << "\n  ],\n  \"extra_managed_files\": []";
+            AppendUserEngineLodGuardJson(out, ledger_b.user_engine_lod_guard);
+            out << "\n}\n";
             AtomicWrite(JournalPath(base), out.str());
         };
 
@@ -3404,7 +3690,13 @@ bool PerformRollback(const fs::path& raw_base, const fs::path& raw_target, std::
                   << JsonEscape((win64 / kBootstrap[i]).wstring()) << "\", \"sha256\": \"" << expected_a[i]
                   << "\", \"size\": " << content_a[i].size() << " }";
         }
-        out_a << "\n  ],\n  \"extra_managed_files\": []\n}\n";
+        const UserEngineLodGuard restored_lod_a = ledger_a.user_engine_lod_guard.present
+            ? ledger_a.user_engine_lod_guard
+            : ((ledger_b.user_engine_lod_guard.present && (ledger_b.user_engine_lod_guard.action == "created" || ledger_b.user_engine_lod_guard.action == "appended_key"))
+                ? ledger_b.user_engine_lod_guard : UserEngineLodGuard{});
+        out_a << "\n  ],\n  \"extra_managed_files\": []";
+        AppendUserEngineLodGuardJson(out_a, restored_lod_a);
+        out_a << "\n}\n";
         fs::create_directories(target_a / L"runtime", ec);
         AtomicWrite(JournalPath(target_a), out_a.str());
 
@@ -3497,6 +3789,10 @@ bool PerformUninstall(const fs::path& raw_base, std::wstring& msg_out)
             if (!owned[i].empty()) files.push_back(ledger.win64_dir / kBootstrap[i]);
         files.insert(files.end(), pending.begin(), pending.end());
         const auto batch = files.empty() ? fs::path{} : StageFilesToBackup(files, base, "uninstall");
+        try {
+            RevertUserEngineLodGuard(ledger.win64_dir, ledger.user_engine_lod_guard, base);
+        } catch (...) {
+        }
         std::ostringstream journal;
         journal << "{\n  \"schema_version\": 1,\n  \"state\": \"uninstalled\",\n  \"win64_dir\": \""
             << JsonEscape(ledger.win64_dir.wstring()) << "\",\n  \"staged_batch\": \"" << JsonEscape(batch.wstring()) << "\"\n}\n";
@@ -3873,9 +4169,122 @@ struct UpdateCheckResult {
     std::wstring asset_digest;
     std::wstring asset_url;
     std::wstring published_at;
+    std::wstring notes_zh;
+    std::wstring notes_en;
     std::vector<ManifestFileSpec> files;
     std::wstring error;
 };
+
+constexpr size_t kMaxReleaseNotesChars = 2400;
+
+std::wstring NormalizeReleaseNotes(const std::string& utf8_raw, size_t max_chars = kMaxReleaseNotesChars)
+{
+    if (utf8_raw.empty()) return {};
+    const std::wstring wide = Utf8ToWide(utf8_raw);
+    if (wide.empty()) return {};
+
+    std::vector<std::wstring> lines;
+    std::wstring cur;
+    for (size_t i = 0; i < wide.size(); ++i) {
+        const wchar_t c = wide[i];
+        if (c == L'\r') {
+            if (i + 1 < wide.size() && wide[i + 1] == L'\n') ++i;
+            lines.push_back(std::move(cur));
+            cur.clear();
+        } else if (c == L'\n') {
+            lines.push_back(std::move(cur));
+            cur.clear();
+        } else if (c == L'\t') {
+            cur += L"  ";
+        } else if (c >= 0x20 && c != 0x7F) {
+            cur.push_back(c);
+        }
+    }
+    lines.push_back(std::move(cur));
+
+    std::vector<std::wstring> clean_lines;
+    int blank_run = 0;
+    for (auto& line : lines) {
+        while (!line.empty() && line.back() == L' ') line.pop_back();
+        bool all_space = true;
+        for (wchar_t c : line) {
+            if (c != L' ') { all_space = false; break; }
+        }
+        if (all_space) {
+            ++blank_run;
+            if (!clean_lines.empty() && blank_run <= 1) clean_lines.emplace_back();
+        } else {
+            blank_run = 0;
+            clean_lines.push_back(std::move(line));
+        }
+    }
+    while (!clean_lines.empty() && clean_lines.back().empty()) clean_lines.pop_back();
+
+    std::wstring out;
+    for (size_t i = 0; i < clean_lines.size(); ++i) {
+        if (i > 0) out.push_back(L'\n');
+        out += clean_lines[i];
+    }
+    if (max_chars > 3 && out.size() > max_chars) {
+        size_t cut = max_chars - 3;
+        // Avoid splitting a UTF-16 surrogate pair
+        if (cut > 0 && out[cut - 1] >= 0xD800 && out[cut - 1] <= 0xDBFF) --cut;
+        out.resize(cut);
+        while (!out.empty() && (out.back() == L' ' || out.back() == L'\n')) out.pop_back();
+        out += L"...";
+    }
+    return out;
+}
+
+std::wstring SelectLocalizedReleaseNotes(const UpdateCheckResult& r)
+{
+    if (g_zh_ui) return !r.notes_zh.empty() ? r.notes_zh : r.notes_en;
+    return !r.notes_en.empty() ? r.notes_en : r.notes_zh;
+}
+
+std::wstring FormatReleaseNotesForWin32(const std::wstring& norm_lf)
+{
+    std::wstring out;
+    out.reserve(norm_lf.size() + 32);
+    for (wchar_t c : norm_lf) {
+        if (c == L'\n') out += L"\r\n";
+        else out.push_back(c);
+    }
+    return out;
+}
+
+std::wstring FirstReleaseNoteHighlight(const std::wstring& norm_lf, size_t max_chars = 72)
+{
+    if (norm_lf.empty()) return {};
+    size_t pos = 0;
+    while (pos < norm_lf.size()) {
+        const size_t nl = norm_lf.find(L'\n', pos);
+        const size_t end = (nl == std::wstring::npos) ? norm_lf.size() : nl;
+        std::wstring line = norm_lf.substr(pos, end - pos);
+        pos = (nl == std::wstring::npos) ? norm_lf.size() : (nl + 1);
+        while (!line.empty() && line.front() == L' ') line.erase(line.begin());
+        while (!line.empty() && line.back() == L' ') line.pop_back();
+        if (line.empty()) continue;
+        for (const wchar_t* pfx : { L"- ", L"* ", L"\u2022 ", L"\u00B7 " }) {
+            const size_t plen = wcslen(pfx);
+            if (line.size() >= plen && line.compare(0, plen, pfx) == 0) {
+                line.erase(0, plen);
+                while (!line.empty() && line.front() == L' ') line.erase(line.begin());
+                break;
+            }
+        }
+        if (line.empty()) continue;
+        if (max_chars > 3 && line.size() > max_chars) {
+            size_t cut = max_chars - 3;
+            if (cut > 0 && line[cut - 1] >= 0xD800 && line[cut - 1] <= 0xDBFF) --cut;
+            line.resize(cut);
+            while (!line.empty() && line.back() == L' ') line.pop_back();
+            line += L"...";
+        }
+        return line;
+    }
+    return {};
+}
 
 bool ParseJsonUint64(const ledger_json::Value& v, uint64_t& out)
 {
@@ -3922,6 +4331,16 @@ UpdateCheckResult ParseUpdateManifestJson(const std::string& body, const std::st
         }
         if (auto it = root.fields.find("published_at"); it != root.fields.end() && it->second.type == ledger_json::Value::Type::String)
             res.published_at = Utf8ToWide(it->second.text);
+        if (auto it = root.fields.find("notes_zh"); it != root.fields.end() && it->second.type != ledger_json::Value::Type::Null) {
+            if (it->second.type != ledger_json::Value::Type::String)
+                throw std::runtime_error("invalid manifest notes_zh field");
+            res.notes_zh = NormalizeReleaseNotes(it->second.text);
+        }
+        if (auto it = root.fields.find("notes_en"); it != root.fields.end() && it->second.type != ledger_json::Value::Type::Null) {
+            if (it->second.type != ledger_json::Value::Type::String)
+                throw std::runtime_error("invalid manifest notes_en field");
+            res.notes_en = NormalizeReleaseNotes(it->second.text);
+        }
         if (auto it = root.fields.find("release_url"); it != root.fields.end() && it->second.type == ledger_json::Value::Type::String) {
             const std::wstring cand = Utf8ToWide(it->second.text);
             if (IsAllowedGithubReleaseUrl(cand)) res.release_url = cand;
@@ -4323,6 +4742,11 @@ std::wstring FormatUpdateDialogMessage(const UpdateCheckResult& r)
             : r.asset_digest;
         ss << TrW(L"校验摘要：", L"Digest: ") << short_sha << L"\r\n";
     }
+    const std::wstring notes = SelectLocalizedReleaseNotes(r);
+    if (!notes.empty()) {
+        ss << L"\r\n" << TrW(L"更新内容：\r\n", L"What's New:\r\n")
+           << FormatReleaseNotesForWin32(notes) << L"\r\n";
+    }
     ss << L"\r\n";
     if (r.requires_manual_upgrade) {
         ss << TrW(L"该版本升级了安装器协议，请打开 GitHub Releases 手动下载新版安装包。",
@@ -4374,7 +4798,17 @@ int RunCli(int argc, wchar_t** argv, const fs::path& base_root)
         else if (a == L"--lang" && i + 1 < argc) g_zh_ui = DetectChineseUi(argv[++i]);
     }
     if (action == L"check-update") {
-        const auto res = CheckLatestReleaseWinHttp(CurrentEffectiveVersionUtf8(base_root));
+        UpdateCheckResult res;
+        if (!manifest_arg.empty()) {
+            try {
+                const std::string mtext = ReadFileChecked(manifest_arg);
+                res = ParseUpdateManifestJson(mtext, CurrentEffectiveVersionUtf8(base_root));
+            } catch (const std::exception& e) {
+                res.error = Utf8ToWide(e.what());
+            }
+        } else {
+            res = CheckLatestReleaseWinHttp(CurrentEffectiveVersionUtf8(base_root));
+        }
         if (!res.ok) {
             CliPrint(L"CLI_ERR: " + res.error);
             return 1;
@@ -4471,6 +4905,7 @@ enum CtrlId : int {
     IDC_BTN_UNINSTALL = 108,
     IDC_BTN_MORE = 114,
     IDC_BTN_UPDATE_NOW = 115,
+    IDC_BTN_UPDATE_NOTES = 116,
 };
 
 enum MenuId : int {
@@ -4486,6 +4921,7 @@ enum MenuId : int {
 constexpr UINT WM_APP_UPDATE_RESULT   = WM_APP + 1;
 constexpr UINT WM_APP_UPDATE_PROGRESS = WM_APP + 2;
 constexpr UINT WM_APP_UPDATE_DONE     = WM_APP + 3;
+constexpr UINT WM_APP_PREVIEW_DIALOG  = WM_APP + 4;
 
 struct UpdateProgressMsg {
     int stage = 0; // 0=downloading, 1=verifying/extracting, 2=switching
@@ -4726,6 +5162,7 @@ struct GuiState {
     HWND     btn_uninstall = nullptr;
     HWND     btn_more = nullptr;
     HWND     btn_update_now = nullptr;
+    HWND     btn_update_notes = nullptr;
     HWND     hover_btn = nullptr;
 
     std::wstring pkg_version;
@@ -4738,6 +5175,8 @@ struct GuiState {
     bool         auto_check_updates = true;
     bool         no_auto_update_flag = false;
     bool         preview_update_flag = false;
+    bool         preview_update_dialog_flag = false;
+    bool         preview_long_notes_flag = false;
     bool         update_checking = false;
     bool         show_update_bar = false;
     bool         update_applying = false;
@@ -4853,13 +5292,14 @@ void DrawFlatButton(const DRAWITEMSTRUCT* dis, GuiState* st)
     if (bw <= 0 || bh <= 0) return;
 
     const bool is_update_btn = (dis->CtlID == IDC_BTN_UPDATE_NOW);
+    const bool is_update_notes = (dis->CtlID == IDC_BTN_UPDATE_NOTES);
     const bool is_primary = (dis->CtlID == IDC_BTN_INSTALL || dis->CtlID == IDOK || (is_update_btn && !(st && st->update_applying)));
     const bool in_card = (dis->CtlID == IDC_BTN_BROWSE_GAME || dis->CtlID == IDC_BTN_BROWSE_WWMI);
     const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
     const bool pressed = (dis->itemState & ODS_SELECTED) != 0;
     const bool hovered = (!disabled && st && st->hover_btn == dis->hwndItem);
 
-    COLORREF bg_under = is_update_btn ? ui_theme::kGoldSoftBg : (in_card ? ui_theme::kCardBg : ui_theme::kWindowBg);
+    COLORREF bg_under = (is_update_btn || is_update_notes) ? ui_theme::kGoldSoftBg : (in_card ? ui_theme::kCardBg : ui_theme::kWindowBg);
     COLORREF fill = ui_theme::kSecBg;
     COLORREF border = ui_theme::kSecBorder;
     COLORREF text_fg = ui_theme::kTextPrimary;
@@ -4879,6 +5319,24 @@ void DrawFlatButton(const DRAWITEMSTRUCT* dis, GuiState* st)
         } else {
             fill = ui_theme::kGold;
             text_fg = ui_theme::kGoldText;
+        }
+    } else if (is_update_notes) {
+        if (disabled) {
+            fill = ui_theme::kSecDisBg;
+            border = ui_theme::kSecDisBdr;
+            text_fg = ui_theme::kTextDisabled;
+        } else if (pressed) {
+            fill = RGB(44, 38, 24);
+            border = ui_theme::kGoldSoftBdr;
+            text_fg = ui_theme::kGoldSoftFg;
+        } else if (hovered) {
+            fill = RGB(68, 58, 36);
+            border = ui_theme::kGold;
+            text_fg = ui_theme::kTextPrimary;
+        } else {
+            fill = RGB(54, 46, 29);
+            border = ui_theme::kGoldSoftBdr;
+            text_fg = ui_theme::kGoldSoftFg;
         }
     } else {
         if (disabled) {
@@ -5132,6 +5590,30 @@ void RefreshGuiReport(HWND hwnd, GuiState* st)
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
+void ApplyUpdateBannerText(GuiState* st, const UpdateCheckResult& res)
+{
+    if (!st) return;
+    wchar_t sz_buf[32]{};
+    swprintf_s(sz_buf, L"%.1f MB", static_cast<double>(res.asset_bytes) / (1024.0 * 1024.0));
+    st->update_bar_title = g_zh_ui
+        ? (L"发现新版本 " + res.current_version + L" \u2192 " + res.latest_version + L"（" + sz_buf + L"）")
+        : (L"Update available: " + res.current_version + L" -> " + res.latest_version + L" (" + sz_buf + L")");
+    if (res.requires_manual_upgrade) {
+        st->update_bar_sub = TrW(
+            L"该版本更新了安装器协议，请点击右侧打开下载页",
+            L"Newer updater protocol required; click to open GitHub Releases");
+        return;
+    }
+    const std::wstring highlight = FirstReleaseNoteHighlight(SelectLocalizedReleaseNotes(res), 72);
+    if (!highlight.empty()) {
+        st->update_bar_sub = highlight;
+    } else {
+        st->update_bar_sub = TrW(
+            L"原地无感升级，自动 SHA-256 校验并完整保留一键回滚",
+            L"Verified in-app slot upgrade with automatic one-click rollback");
+    }
+}
+
 void SyncUpdateBarLayout(HWND hwnd, GuiState* st)
 {
     if (!hwnd || !st) return;
@@ -5161,6 +5643,18 @@ void SyncUpdateBarLayout(HWND hwnd, GuiState* st)
             InvalidateRect(st->btn_update_now, nullptr, FALSE);
         } else {
             ShowWindow(st->btn_update_now, SW_HIDE);
+        }
+    }
+    if (st->btn_update_notes) {
+        if (st->show_update_bar && !st->update_applying && st->available_update) {
+            const bool has_notes = !SelectLocalizedReleaseNotes(*st->available_update).empty();
+            MoveWindow(st->btn_update_notes, target_cw - s(242), s(331), s(92), s(30), TRUE);
+            SetWindowTextW(st->btn_update_notes,
+                has_notes ? TrW(L"更新内容", L"What's New") : TrW(L"查看详情", L"Details"));
+            ShowWindow(st->btn_update_notes, SW_SHOW);
+            InvalidateRect(st->btn_update_notes, nullptr, FALSE);
+        } else {
+            ShowWindow(st->btn_update_notes, SW_HIDE);
         }
     }
     InvalidateRect(hwnd, nullptr, FALSE);
@@ -5256,7 +5750,8 @@ void PaintMainWindow(HWND hwnd, HDC hdc, GuiState* st)
         const int ub_y = s(322), ub_h = s(48);
         c.RoundRectAA(s(20), ub_y, cw - s(40), ub_h, static_cast<float>(s(10)), ui_theme::kGoldSoftBg, ui_theme::kGoldSoftBdr, 1.0f);
         c.CircleAA(static_cast<float>(s(35)), static_cast<float>(ub_y + s(16)), static_cast<float>(s(4)), ui_theme::kGold);
-        const int text_r = cw - s(154);
+        const bool show_notes_btn = (!st->update_applying && st->available_update.has_value());
+        const int text_r = show_notes_btn ? (cw - s(252)) : (cw - s(154));
         c.Text(st->font_bold, ui_theme::kGoldSoftFg, st->update_bar_title,
             RECT{ s(46), ub_y + s(6), text_r, ub_y + s(25) }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         if (st->update_applying) {
@@ -5284,8 +5779,22 @@ struct ObsidianDialogState {
     HWND         btn_cancel = nullptr;
     bool         done = false;
     bool         accepted = false;
+    int          card_top = 0;
     int          card_h = 0;
+    int          body_total_h = 0;
+    int          scroll_y = 0;
+    int          scroll_max = 0;
+    RECT         track_rc{};
+    RECT         thumb_rc{};
+    bool         dragging_thumb = false;
+    int          drag_grab_y = 0;
 };
+
+void ClampObsidianScroll(ObsidianDialogState* ds)
+{
+    if (!ds) return;
+    ds->scroll_y = std::clamp(ds->scroll_y, 0, std::max(0, ds->scroll_max));
+}
 
 LRESULT CALLBACK ObsidianDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -5305,8 +5814,22 @@ LRESULT CALLBACK ObsidianDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         const int ch = cr.bottom - cr.top;
         const auto s = [&](int v) { return st->sc(v); };
 
-        const int bw_ok = s(ds->ok_label.size() > 4 ? 128 : 96);
-        const int bw_cancel = s(ds->cancel_label.size() > 4 ? 112 : 88);
+        auto measure_btn_w = [&](HFONT font, const std::wstring& label, int min_w, int max_w) {
+            int w = min_w;
+            if (HDC dc = GetDC(hwnd)) {
+                HGDIOBJ old_f = SelectObject(dc, font);
+                SIZE sz{};
+                if (!label.empty() && GetTextExtentPoint32W(dc, label.c_str(), static_cast<int>(label.size()), &sz)) {
+                    w = std::clamp(static_cast<int>(sz.cx) + s(32), min_w, max_w);
+                }
+                SelectObject(dc, old_f);
+                ReleaseDC(hwnd, dc);
+            }
+            return w;
+        };
+
+        const int bw_ok = measure_btn_w(st->font_bold, ds->ok_label, s(96), s(190));
+        const int bw_cancel = measure_btn_w(st->font_regular, ds->cancel_label, s(88), s(150));
         const int bh = s(34);
         const int by = ch - s(16) - bh;
         int rx = cw - s(20);
@@ -5329,6 +5852,64 @@ LRESULT CALLBACK ObsidianDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         SetFocus(ds->btn_ok);
         return 0;
     }
+    case WM_MOUSEWHEEL:
+        if (ds && ds->parent_st && ds->scroll_max > 0) {
+            const int delta = GET_WHEEL_DELTA_WPARAM(wp);
+            const int step = ds->parent_st->sc(44);
+            ds->scroll_y -= (delta / WHEEL_DELTA) * step;
+            ClampObsidianScroll(ds);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        break;
+    case WM_LBUTTONDOWN:
+        if (ds && ds->scroll_max > 0) {
+            const POINT pt{ static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) };
+            RECT hit_track = ds->track_rc;
+            InflateRect(&hit_track, ds->parent_st ? ds->parent_st->sc(6) : 6, 0);
+            if (PtInRect(&ds->thumb_rc, pt)) {
+                ds->dragging_thumb = true;
+                ds->drag_grab_y = pt.y - ds->thumb_rc.top;
+                SetCapture(hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (PtInRect(&hit_track, pt)) {
+                const int track_h = std::max(1, static_cast<int>(ds->track_rc.bottom - ds->track_rc.top));
+                const int thumb_h = std::max(1, static_cast<int>(ds->thumb_rc.bottom - ds->thumb_rc.top));
+                const int avail = std::max(1, track_h - thumb_h);
+                const int target_top = std::clamp(static_cast<int>(pt.y) - thumb_h / 2, static_cast<int>(ds->track_rc.top), static_cast<int>(ds->track_rc.bottom) - thumb_h);
+                ds->scroll_y = ((target_top - ds->track_rc.top) * ds->scroll_max) / avail;
+                ClampObsidianScroll(ds);
+                ds->dragging_thumb = true;
+                ds->drag_grab_y = thumb_h / 2;
+                SetCapture(hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+        }
+        break;
+    case WM_MOUSEMOVE:
+        if (ds && ds->dragging_thumb && ds->scroll_max > 0) {
+            const int py = static_cast<short>(HIWORD(lp));
+            const int track_h = std::max(1, static_cast<int>(ds->track_rc.bottom - ds->track_rc.top));
+            const int thumb_h = std::max(1, static_cast<int>(ds->thumb_rc.bottom - ds->thumb_rc.top));
+            const int avail = std::max(1, track_h - thumb_h);
+            const int top = std::clamp(py - ds->drag_grab_y, static_cast<int>(ds->track_rc.top), static_cast<int>(ds->track_rc.bottom) - thumb_h);
+            ds->scroll_y = ((top - ds->track_rc.top) * ds->scroll_max) / avail;
+            ClampObsidianScroll(ds);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        break;
+    case WM_LBUTTONUP:
+    case WM_CAPTURECHANGED:
+        if (ds && ds->dragging_thumb) {
+            ds->dragging_thumb = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        break;
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT: {
@@ -5360,9 +5941,42 @@ LRESULT CALLBACK ObsidianDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
 
                 const int card_h = std::max(s(64), ch - top_y - s(64));
+                ds->card_top = top_y;
+                ds->card_h = card_h;
                 c.RoundRectAA(s(20), top_y, cw - s(40), card_h, static_cast<float>(s(10)), ui_theme::kCardBg, ui_theme::kCardBorder, 1.0f);
+
+                const int view_top = top_y + s(12);
+                const int view_bot = top_y + card_h - s(12);
+                const int view_h = std::max(s(24), view_bot - view_top);
+                const bool scrollable = (ds->scroll_max > 0);
+                const int text_right = scrollable ? (cw - s(44)) : (cw - s(34));
+
+                const int saved = SaveDC(c.dc);
+                IntersectClipRect(c.dc, s(34), view_top, text_right, view_bot);
                 c.Text(st->font_regular, ui_theme::kTextPrimary, ds->body,
-                    RECT{ s(34), top_y + s(12), cw - s(34), top_y + card_h - s(10) }, DT_LEFT | DT_TOP | DT_WORDBREAK);
+                    RECT{ s(34), view_top - ds->scroll_y, text_right, view_top - ds->scroll_y + std::max(view_h, ds->body_total_h + s(16)) },
+                    DT_LEFT | DT_TOP | DT_WORDBREAK);
+                RestoreDC(c.dc, saved);
+
+                if (scrollable) {
+                    const int sb_w = s(6);
+                    const int sb_x = cw - s(32);
+                    const int sb_y = top_y + s(10);
+                    const int sb_h = std::max(s(24), card_h - s(20));
+                    ds->track_rc = RECT{ sb_x, sb_y, sb_x + sb_w, sb_y + sb_h };
+                    c.RoundRectAA(sb_x, sb_y, sb_w, sb_h, static_cast<float>(sb_w) * 0.5f, RGB(20, 19, 23), RGB(20, 19, 23), 0.0f);
+
+                    const int total_h = std::max(view_h + 1, ds->body_total_h);
+                    const int thumb_h = std::clamp((sb_h * view_h) / total_h, s(28), sb_h);
+                    const int avail = std::max(1, sb_h - thumb_h);
+                    const int thumb_y = sb_y + (avail * ds->scroll_y) / std::max(1, ds->scroll_max);
+                    ds->thumb_rc = RECT{ sb_x, thumb_y, sb_x + sb_w, thumb_y + thumb_h };
+                    const COLORREF thumb_col = ds->dragging_thumb ? ui_theme::kGold : RGB(94, 80, 50);
+                    c.RoundRectAA(sb_x, thumb_y, sb_w, thumb_h, static_cast<float>(sb_w) * 0.5f, thumb_col, thumb_col, 0.0f);
+                } else {
+                    ds->track_rc = RECT{};
+                    ds->thumb_rc = RECT{};
+                }
                 BitBlt(hdc, 0, 0, cw, ch, c.dc, 0, 0, SRCCOPY);
             }
         }
@@ -5428,15 +6042,30 @@ bool ShowObsidianDialog(
     }
 
     const auto s = [&](int v) { return st->sc(v); };
-    const int cw = s(490);
+    const int cw = s(520);
+    const int max_static_h = s(340);
     int text_h = s(72);
+    int body_total_h = s(72);
+    int scroll_max = 0;
     if (HDC tmp_dc = GetDC(owner)) {
         HGDIOBJ old_f = SelectObject(tmp_dc, st->font_regular);
         RECT calc{ 0, 0, cw - s(68), 0 };
         DrawTextW(tmp_dc, body.c_str(), static_cast<int>(body.size()), &calc, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+        int raw_h = static_cast<int>(calc.bottom - calc.top);
+        if (raw_h > max_static_h) {
+            // Re-measure with narrower width to reserve space for the custom Obsidian scrollbar track
+            RECT calc_sb{ 0, 0, cw - s(78), 0 };
+            DrawTextW(tmp_dc, body.c_str(), static_cast<int>(body.size()), &calc_sb, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+            raw_h = static_cast<int>(calc_sb.bottom - calc_sb.top);
+            text_h = max_static_h;
+            body_total_h = raw_h;
+            scroll_max = std::max(0, raw_h - max_static_h);
+        } else {
+            text_h = std::max(raw_h, s(44));
+            body_total_h = text_h;
+        }
         SelectObject(tmp_dc, old_f);
         ReleaseDC(owner, tmp_dc);
-        text_h = std::clamp(static_cast<int>(calc.bottom - calc.top), s(44), s(280));
     }
     const int badge_h = badge.empty() ? 0 : s(32);
     const int ch = s(16) + badge_h + (text_h + s(26)) + s(64);
@@ -5461,6 +6090,8 @@ bool ShowObsidianDialog(
     ds.body = body;
     ds.ok_label = ok_label;
     ds.cancel_label = cancel_label;
+    ds.body_total_h = body_total_h;
+    ds.scroll_max = scroll_max;
 
     HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"WwmiObsidianDlgWnd", title.c_str(),
         style, x, y, ww, wh, owner, nullptr, hInst, &ds);
@@ -5491,6 +6122,23 @@ bool ShowObsidianDialog(
                 ds.done = true;
                 break;
             }
+            if (m.message == WM_KEYDOWN && ds.scroll_max > 0) {
+                const int line_step = st->sc(28);
+                const int page_step = std::max(st->sc(120), ds.card_h - st->sc(48));
+                bool handled_scroll = true;
+                if (m.wParam == VK_DOWN) ds.scroll_y += line_step;
+                else if (m.wParam == VK_UP) ds.scroll_y -= line_step;
+                else if (m.wParam == VK_NEXT) ds.scroll_y += page_step;
+                else if (m.wParam == VK_PRIOR) ds.scroll_y -= page_step;
+                else if (m.wParam == VK_HOME) ds.scroll_y = 0;
+                else if (m.wParam == VK_END) ds.scroll_y = ds.scroll_max;
+                else handled_scroll = false;
+                if (handled_scroll) {
+                    ClampObsidianScroll(&ds);
+                    InvalidateRect(dlg, nullptr, FALSE);
+                    continue;
+                }
+            }
             if (!IsDialogMessageW(dlg, &m)) {
                 TranslateMessage(&m);
                 DispatchMessageW(&m);
@@ -5503,6 +6151,30 @@ bool ShowObsidianDialog(
         PostQuitMessage(static_cast<int>(quit_code));
     }
     return ds.accepted;
+}
+
+void ShowUpdateDetailsDialog(HWND hwnd, GuiState* st, const UpdateCheckResult& res)
+{
+    const std::wstring badge = res.update_available
+        ? (g_zh_ui ? (L"发现新版本 · " + res.current_version + L" \u2192 " + res.latest_version)
+                   : (L"Update Available · " + res.current_version + L" -> " + res.latest_version))
+        : (g_zh_ui ? (L"已是最新版本 · " + res.current_version)
+                   : (L"Up to Date · " + res.current_version));
+    const bool can_in_app = (res.update_available && res.from_manifest && !res.requires_manual_upgrade);
+    const bool accepted = ShowObsidianDialog(
+        hwnd, st, TrW(L"检查更新", L"Check for Updates"),
+        badge, res.update_available ? 1 : 2, FormatUpdateDialogMessage(res),
+        can_in_app ? TrW(L"一键下载并升级", L"Download & Update")
+                   : (res.update_available ? TrW(L"打开下载页", L"Open Release") : TrW(L"查看发布页", L"Open Releases")),
+        TrW(L"暂不更新", L"Close"));
+    if (accepted) {
+        if (can_in_app) {
+            SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDC_BTN_UPDATE_NOW, BN_CLICKED), 0);
+        } else if (!(st && (st->preview_update_flag || st->preview_update_dialog_flag)) &&
+                   IsAllowedGithubReleaseUrl(res.release_url)) {
+            ShellExecuteW(hwnd, L"open", res.release_url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+    }
 }
 
 void ShowMoreMenu(HWND hwnd, GuiState* st)
@@ -5577,9 +6249,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         const int fy = s(328), fh = s(38);
         st->btn_install    = mk_btn(TrW(L"一键安装启用", L"Install & Enable"), s(20), fy, s(208), fh, IDC_BTN_INSTALL);
         st->btn_uninstall  = mk_btn(TrW(L"卸载", L"Uninstall"), s(240), fy, s(88), fh, IDC_BTN_UNINSTALL);
-        st->btn_more       = mk_btn(TrW(L"更多操作", L"More"), cw - s(132), fy, s(112), fh, IDC_BTN_MORE);
-        st->btn_update_now = mk_btn(TrW(L"一键升级", L"Update Now"), cw - s(142), s(331), s(112), s(30), IDC_BTN_UPDATE_NOW);
+        st->btn_more         = mk_btn(TrW(L"更多操作", L"More"), cw - s(132), fy, s(112), fh, IDC_BTN_MORE);
+        st->btn_update_now   = mk_btn(TrW(L"一键升级", L"Update Now"), cw - s(142), s(331), s(112), s(30), IDC_BTN_UPDATE_NOW);
+        st->btn_update_notes = mk_btn(TrW(L"更新内容", L"What's New"), cw - s(242), s(331), s(92), s(30), IDC_BTN_UPDATE_NOTES);
         ShowWindow(st->btn_update_now, SW_HIDE);
+        ShowWindow(st->btn_update_notes, SW_HIDE);
 
         st->auto_check_updates = LoadAutoCheckPref(st->base_root);
         const fs::path g = AutoDiscoverGameWin64(st->base_root);
@@ -5588,15 +6262,58 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (!w.empty()) SetWindowTextW(st->edit_wwmi, w.c_str());
         RefreshGuiReport(hwnd, st);
 
-        if (st->preview_update_flag) {
+        if (st->preview_update_flag || st->preview_update_dialog_flag) {
+            UpdateCheckResult sample{};
+            sample.ok = true;
+            sample.from_manifest = true;
+            sample.update_available = true;
+            sample.current_version = st->pkg_version.empty() ? L"v1.0.9" : st->pkg_version;
+            sample.latest_version = L"v1.0.10";
+            sample.latest_version_utf8 = "v1.0.10";
+            sample.published_at = L"2026-12-08T10:00:00Z";
+            sample.asset_name = L"WWMI-DX12-RT-win64.zip";
+            sample.asset_bytes = 18664652;
+            sample.asset_digest = L"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+            sample.release_url = L"https://github.com/Bud-Open/wwmi-dx12-rt/releases/tag/v1.0.10";
+            sample.notes_zh = NormalizeReleaseNotes(
+                st->preview_long_notes_flag
+                    ? "- 安装器提示有新版本时支持直接预览本次中英文更新说明\n"
+                      "- 主窗口底部更新横幅新增「更新内容」按钮与首条亮点预览\n"
+                      "- 更新详情弹窗支持长文本自动滚动，完整阅读不裁切、不遮挡底部按钮\n"
+                      "- 兼容 v1.0.5 ~ v1.0.9 旧版更新清单，缺少说明字段时自动优雅降级\n"
+                      "- 打包脚本新增 --notes-file / --notes-zh / --notes-en 参数，自动拆分双语 Markdown\n"
+                      "- 跨平台 Linux/SteamOS CLI 与图形向导同步展示本次更新说明与升级前确认\n"
+                      "- 离线模式与启动静默检测策略保持不变，游戏内 dxgi.dll 与插件 100% 离线零联网\n"
+                      "- 修复关光追模式下部分角色皮肤缺失与贴图异常，同步保留完整一键回滚能力\n"
+                      "- 收紧近距离透明虚化处理范围，避免切角色入场过场动画提前显形\n"
+                      "- 优化多跳 Mip 贴图父链解析，消除冷缓存切人时双形态贴图概率错乱\n"
+                      "- 精简默认运行日志体积并自动脱敏路径，便于排查问题与分享反馈"
+                    : "- 安装器提示有新版本时支持直接预览本次中英文更新说明\n"
+                      "- 更新详情弹窗支持长文本自动滚动，完整阅读不裁切\n"
+                      "- 兼容旧版更新清单与离线模式，游戏运行组件保持 100% 离线零联网");
+            sample.notes_en = NormalizeReleaseNotes(
+                st->preview_long_notes_flag
+                    ? "- Show bilingual release notes directly in the update banner and update details dialog\n"
+                      "- Add a dedicated What's New button and first-line highlight preview on the update banner\n"
+                      "- Automatically switch long changelogs to a dark scrollable view without clipping buttons\n"
+                      "- 100% backward compatible with v1.0.5 - v1.0.9 manifests when release notes are omitted\n"
+                      "- Add --notes-file / --notes-zh / --notes-en flags to package_release.py with Markdown splitting\n"
+                      "- Align Linux/SteamOS CLI check-update and GUI confirmation dialogs with localized release notes\n"
+                      "- Preserve silent offline fallback while keeping in-game dxgi.dll and add-ons 100% offline\n"
+                      "- Fix missing skins and textures when hardware Ray Tracing is disabled, preserving rollback\n"
+                      "- Narrow close-camera decensor bypass to prevent premature reveals in entrance animations\n"
+                      "- Harden multi-hop streaming mip parent resolution against cold-cache texture mismatches\n"
+                      "- Reduce default runtime log noise with automatic path redaction for easier troubleshooting"
+                    : "- Show bilingual release notes directly in the update banner and update details dialog\n"
+                      "- Automatically switch long changelogs to a dark scrollable view without clipping buttons\n"
+                      "- 100% backward compatible with older manifests while keeping in-game DLLs strictly offline");
+            st->available_update = sample;
             st->show_update_bar = true;
-            st->update_bar_title = g_zh_ui
-                ? (L"发现新版本 " + st->pkg_version + L" \u2192 v1.0.6（17.7 MB）")
-                : (L"Update available: " + st->pkg_version + L" -> v1.0.6 (17.7 MB)");
-            st->update_bar_sub = TrW(
-                L"原地无感升级，自动 SHA-256 校验并完整保留一键回滚",
-                L"Verified in-app slot upgrade with automatic one-click rollback");
+            ApplyUpdateBannerText(st, sample);
             SyncUpdateBarLayout(hwnd, st);
+            if (st->preview_update_dialog_flag) {
+                PostMessageW(hwnd, WM_APP_PREVIEW_DIALOG, 0, 0);
+            }
         } else if (st->auto_check_updates && !st->no_auto_update_flag) {
             st->update_checking = true;
             const std::string cur_ver = CurrentEffectiveVersionUtf8(st->base_root);
@@ -5779,7 +6496,12 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         } else if (id == IDM_TOGGLE_AUTO_CHECK) {
             st->auto_check_updates = !st->auto_check_updates;
             try { SaveAutoCheckPref(st->base_root, st->auto_check_updates); } catch (...) {}
+        } else if (id == IDC_BTN_UPDATE_NOTES) {
+            if (!st->update_applying && st->available_update && st->available_update->ok) {
+                ShowUpdateDetailsDialog(hwnd, st, *st->available_update);
+            }
         } else if (id == IDC_BTN_UPDATE_NOW) {
+            const bool is_preview = (st->preview_update_flag || st->preview_update_dialog_flag);
             if (st->update_applying) {
                 if (st->update_critical && st->update_critical->load()) return 0;
                 if (st->update_cancel) st->update_cancel->store(true);
@@ -5789,7 +6511,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             if (!st->available_update || !st->available_update->ok) return 0;
             if (st->available_update->requires_manual_upgrade) {
-                if (IsAllowedGithubReleaseUrl(st->available_update->release_url))
+                if (!is_preview && IsAllowedGithubReleaseUrl(st->available_update->release_url))
                     ShellExecuteW(hwnd, L"open", st->available_update->release_url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                 return 0;
             }
@@ -5811,18 +6533,57 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             auto live = st->live_hwnd;
             auto cancel = st->update_cancel;
             auto critical = st->update_critical;
-            st->update_worker = std::thread([base, manifest_copy, live, cancel, critical]() {
+            st->update_worker = std::thread([base, manifest_copy, live, cancel, critical, is_preview]() {
                 bool replaced = false;
                 std::wstring msg;
-                const bool ok = PerformVerifiedSelfUpdateWin(
-                    base, manifest_copy, nullptr,
-                    [live](int stage, uint64_t done, uint64_t total) {
+                bool ok = false;
+                if (is_preview) {
+                    auto post_prog = [&](int stage, uint64_t done, uint64_t total) {
                         const HWND t = live ? live->load() : nullptr;
                         if (!t) return;
                         auto* p = new UpdateProgressMsg{ stage, done, total };
                         if (!PostMessageW(t, WM_APP_UPDATE_PROGRESS, 0, reinterpret_cast<LPARAM>(p))) delete p;
-                    },
-                    cancel.get(), replaced, msg, critical.get());
+                    };
+                    auto sleep_cancelable = [&](int ms) {
+                        for (int elapsed = 0; elapsed < ms; elapsed += 50) {
+                            if (cancel && cancel->load()) return false;
+                            Sleep(50);
+                        }
+                        return !(cancel && cancel->load());
+                    };
+                    const uint64_t total = manifest_copy.asset_bytes ? manifest_copy.asset_bytes : 18664652ull;
+                    post_prog(0, (total * 58ull) / 100ull, total);
+                    if (sleep_cancelable(1600)) {
+                        post_prog(1, total, total);
+                        if (sleep_cancelable(1600)) {
+                            if (critical) critical->store(true);
+                            post_prog(2, total, total);
+                            Sleep(1400);
+                            ok = true;
+                            replaced = true;
+                            msg = g_zh_ui
+                                ? (L"无感升级完成：" + manifest_copy.current_version + L" \u2192 " + manifest_copy.latest_version +
+                                   L"（目录路径未变，已完整保留配置、Mod 与旧版一键回滚）。\r\n\r\n"
+                                   L"安装器本体已同步更新，下次打开将自动运行新版配置器。")
+                                : (L"Seamless upgrade complete: " + manifest_copy.current_version + L" -> " + manifest_copy.latest_version +
+                                   L" (folder path unchanged; settings, Mods, and one-click rollback preserved).\r\n\r\n"
+                                   L"Setup executable was also updated in place; next launch will run the new version.");
+                        }
+                    }
+                    if (!ok) {
+                        msg = TrW(L"用户已取消更新下载。", L"Update download cancelled by user.");
+                    }
+                } else {
+                    ok = PerformVerifiedSelfUpdateWin(
+                        base, manifest_copy, nullptr,
+                        [live](int stage, uint64_t done, uint64_t total) {
+                            const HWND t = live ? live->load() : nullptr;
+                            if (!t) return;
+                            auto* p = new UpdateProgressMsg{ stage, done, total };
+                            if (!PostMessageW(t, WM_APP_UPDATE_PROGRESS, 0, reinterpret_cast<LPARAM>(p))) delete p;
+                        },
+                        cancel.get(), replaced, msg, critical.get());
+                }
                 const HWND t = live ? live->load() : nullptr;
                 auto* d = new UpdateDoneMsg{ ok, replaced, std::move(msg) };
                 if (!t || !PostMessageW(t, WM_APP_UPDATE_DONE, 0, reinterpret_cast<LPARAM>(d))) delete d;
@@ -5883,17 +6644,19 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             st->show_update_bar = false;
             st->available_update.reset();
         } else if (st->available_update) {
-            wchar_t sz_buf[32]{};
-            swprintf_s(sz_buf, L"%.1f MB", static_cast<double>(st->available_update->asset_bytes) / (1024.0 * 1024.0));
-            st->update_bar_title = g_zh_ui
-                ? (L"发现新版本 " + st->available_update->current_version + L" \u2192 " + st->available_update->latest_version + L"（" + sz_buf + L"）")
-                : (L"Update available: " + st->available_update->current_version + L" -> " + st->available_update->latest_version + L" (" + sz_buf + L")");
+            ApplyUpdateBannerText(st, *st->available_update);
         }
         SyncUpdateBarLayout(hwnd, st);
         RefreshGuiReport(hwnd, st);
         ShowObsidianDialog(hwnd, st, TrW(L"应用内升级", L"In-App Update"),
             d->ok ? TrW(L"升级完成", L"Update Complete") : TrW(L"升级未完成", L"Update Failed"),
             d->ok ? 2 : 3, d->message, TrW(L"确定", L"OK"));
+        return 0;
+    }
+    case WM_APP_PREVIEW_DIALOG: {
+        if (st && st->available_update && st->available_update->ok) {
+            ShowUpdateDetailsDialog(hwnd, st, *st->available_update);
+        }
         return 0;
     }
     case WM_APP_UPDATE_RESULT: {
@@ -5909,14 +6672,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (st && res->ok && res->update_available) {
                 st->available_update = *res;
                 st->show_update_bar = true;
-                wchar_t sz_buf[32]{};
-                swprintf_s(sz_buf, L"%.1f MB", static_cast<double>(res->asset_bytes) / (1024.0 * 1024.0));
-                st->update_bar_title = g_zh_ui
-                    ? (L"发现新版本 " + res->current_version + L" \u2192 " + res->latest_version + L"（" + sz_buf + L"）")
-                    : (L"Update available: " + res->current_version + L" -> " + res->latest_version + L" (" + sz_buf + L")");
-                st->update_bar_sub = res->requires_manual_upgrade
-                    ? TrW(L"该版本更新了安装器协议，请点击右侧打开下载页", L"Newer updater protocol required; click to open GitHub Releases")
-                    : TrW(L"原地无感升级，自动 SHA-256 校验并完整保留一键回滚", L"Verified in-app slot upgrade with automatic one-click rollback");
+                ApplyUpdateBannerText(st, *res);
                 SyncUpdateBarLayout(hwnd, st);
             }
             return 0;
@@ -5931,35 +6687,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (st && res->update_available) {
             st->available_update = *res;
             st->show_update_bar = true;
-            wchar_t sz_buf[32]{};
-            swprintf_s(sz_buf, L"%.1f MB", static_cast<double>(res->asset_bytes) / (1024.0 * 1024.0));
-            st->update_bar_title = g_zh_ui
-                ? (L"发现新版本 " + res->current_version + L" \u2192 " + res->latest_version + L"（" + sz_buf + L"）")
-                : (L"Update available: " + res->current_version + L" -> " + res->latest_version + L" (" + sz_buf + L")");
-            st->update_bar_sub = res->requires_manual_upgrade
-                ? TrW(L"该版本更新了安装器协议，请点击右侧打开下载页", L"Newer updater protocol required; click to open GitHub Releases")
-                : TrW(L"原地无感升级，自动 SHA-256 校验并完整保留一键回滚", L"Verified in-app slot upgrade with automatic one-click rollback");
+            ApplyUpdateBannerText(st, *res);
             SyncUpdateBarLayout(hwnd, st);
         }
-        const std::wstring badge = res->update_available
-            ? (g_zh_ui ? (L"发现新版本 · " + res->current_version + L" \u2192 " + res->latest_version)
-                       : (L"Update Available · " + res->current_version + L" -> " + res->latest_version))
-            : (g_zh_ui ? (L"已是最新版本 · " + res->current_version)
-                       : (L"Up to Date · " + res->current_version));
-        const bool can_in_app = (res->update_available && res->from_manifest && !res->requires_manual_upgrade);
-        const bool accepted = ShowObsidianDialog(
-            hwnd, st, TrW(L"检查更新", L"Check for Updates"),
-            badge, res->update_available ? 1 : 2, FormatUpdateDialogMessage(*res),
-            can_in_app ? TrW(L"一键下载并升级", L"Download & Update")
-                       : (res->update_available ? TrW(L"打开下载页", L"Open Release") : TrW(L"查看发布页", L"Open Releases")),
-            TrW(L"暂不更新", L"Close"));
-        if (accepted) {
-            if (can_in_app) {
-                SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDC_BTN_UPDATE_NOW, BN_CLICKED), 0);
-            } else if (IsAllowedGithubReleaseUrl(res->release_url)) {
-                ShellExecuteW(hwnd, L"open", res->release_url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            }
-        }
+        ShowUpdateDetailsDialog(hwnd, st, *res);
         return 0;
     }
     case WM_CLOSE:
@@ -6010,6 +6741,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow)
     bool cli_mode = false;
     bool no_auto_update = false;
     bool preview_update = false;
+    bool preview_update_dialog = false;
+    bool preview_long_notes = false;
     for (int i = 1; i < argc; ++i) {
         if (wcscmp(argv[i], L"--cli") == 0) {
             cli_mode = true;
@@ -6019,6 +6752,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow)
             no_auto_update = true;
         } else if (wcscmp(argv[i], L"--preview-update") == 0) {
             preview_update = true;
+        } else if (wcscmp(argv[i], L"--preview-update-dialog") == 0) {
+            preview_update_dialog = true;
+        } else if (wcscmp(argv[i], L"--preview-long-notes") == 0) {
+            preview_long_notes = true;
         }
     }
     if (cli_mode) {
@@ -6040,6 +6777,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow)
     st.base_root = base_root;
     st.no_auto_update_flag = no_auto_update;
     st.preview_update_flag = preview_update;
+    st.preview_update_dialog_flag = preview_update_dialog;
+    st.preview_long_notes_flag = preview_long_notes;
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);

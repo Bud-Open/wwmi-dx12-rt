@@ -851,7 +851,9 @@ bool RtFinishPrivateSection(uint64_t section,bool complete,InjectFrame& fr){
     if(work_deadline)
         timer=ctx.reader.author_work(&commit,sizeof(commit),work_deadline,ctx.draw_frame,
             WWMI_RT_SECTION_WORK_BEFORE,0,0,0);
-    cl->SetPipelineState(reinterpret_cast<ID3D12PipelineState*>(ctx.depth_only?graphics.gfx_pso:graphics.gfx_restore()));
+    const auto selected=ctx.depth_only?graphics.gfx_pso:graphics.gfx_restore();
+    const auto variant=ctx.depth_only?0:RtCameraFadeVariant(fr.da.cmd_list,selected);
+    RtCameraFadeScope fade{cl,selected,variant,RtFadeRoute::private_stream};
     struct RestoreMaterialSection {
         ID3D12GraphicsCommandList* list;
         const RtWorldSurface& world;
@@ -884,7 +886,7 @@ bool RtFinishPrivateSection(uint64_t section,bool complete,InjectFrame& fr){
         }
         cl->DrawIndexedInstanced(v.index_count,1,v.first_index,v.base_vertex,0);
         if(v.index_count)RtMaterialDrawNote(fr.da.cmd_list,ctx.mod,selection.component,fr.da.draw_rt.rtv_count,
-            ctx.depth_only?graphics.gfx_pso:graphics.gfx_restore(),RtNoteRoute::old_private,
+            fade.issued,RtNoteRoute::old_private,
             "submitted",v.first_index,v.index_count,v.base_vertex,&ctx.requested[i].rfx,ctx.requested[i].ps,
             ctx.program?&unique_materials[m_idx].tables:nullptr,ctx.requested[i].issued_uv_pairs);
         if(work_deadline)issued_indices+=v.index_count;
@@ -900,7 +902,7 @@ bool RtFinishPrivateSection(uint64_t section,bool complete,InjectFrame& fr){
         if(ctx.cloth&&ctx.requested[i].trace_part<ctx.cloth->parts.size()){
             auto& part=ctx.cloth->parts[ctx.requested[i].trace_part];
             part.emitted_first=v.first_index;part.emitted_count=v.index_count;part.emitted_base=v.base_vertex;
-            part.draw_pso=ctx.depth_only?graphics.gfx_pso:graphics.gfx_restore();
+            part.draw_pso=fade.issued;
             const auto regs=PipelineSrvRegs(part.draw_pso,'p');part.ps_declared=regs.lo;part.ps_known=regs.parsed&&!regs.unbounded;part.ps_unbounded=regs.unbounded;
             if(ctx.program)for(auto& t:part.tex)if(t.descriptor){
                 for(const auto& [root,table]:unique_materials[m_idx].tables.tables)if(root==t.param){t.bound_table=table.ptr;break;}

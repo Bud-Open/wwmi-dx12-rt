@@ -19,9 +19,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sys
 import tempfile
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -297,6 +299,104 @@ def unexpected_in_dir(record: dict, directory: Path, prefix: str) -> list[Path]:
     return unexpected
 
 
+def _parse_ini_section_and_key(line: str) -> tuple[str | None, tuple[str, str] | None]:
+    stripped = line.strip()
+    if not stripped or stripped.startswith(";") or stripped.startswith("#"):
+        return None, None
+    if stripped.startswith("[") and stripped.endswith("]") and len(stripped) >= 2:
+        return stripped[1:-1].strip(), None
+    if "=" in stripped:
+        k, v = stripped.split("=", 1)
+        return None, (k.strip(), v.strip())
+    return None, None
+
+
+def _expected_user_engine_ini_path(win64: Path) -> Path | None:
+    if win64.name.lower() != "win64" or win64.parent.name.lower() != "binaries":
+        return None
+    client_dir = win64.parent.parent
+    if not client_dir.is_dir() or client_dir.is_symlink():
+        return None
+    config_dir = client_dir / "Config"
+    if config_dir.is_symlink():
+        return None
+    target = config_dir / "UserEngine.ini"
+    if target.is_symlink():
+        return None
+    return target
+
+
+def _plan_user_engine_lod_revert(win64: Path, guard: dict | None) -> tuple[str, Path | None, bytes | None]:
+    """Return (status, target_path, rewritten_bytes_or_None) for lossless UserEngine.ini revert."""
+    if not isinstance(guard, dict):
+        return "none", None, None
+    action = guard.get("action")
+    if action not in {"created", "appended_key"}:
+        return "untouched", None, None
+    expected = _expected_user_engine_ini_path(win64)
+    if expected is None:
+        return "skipped_layout", None, None
+    recorded = guard.get("path")
+    if not isinstance(recorded, str) or Path(recorded) != expected:
+        return "skipped_path_mismatch", expected, None
+    if not expected.is_file():
+        return "already_absent", expected, None
+
+    section = str(guard.get("section") or "ConsoleVariables").lower()
+    key = str(guard.get("key") or "r.Kuro.SkeletalMesh.DistanceLODBaseFOV").lower()
+    expected_val = str(guard.get("value") or "165").strip()
+    created_section = bool(guard.get("created_section"))
+
+    raw = expected.read_bytes()
+    has_bom = raw.startswith(b"\xef\xbb\xbf")
+    body = raw[3:] if has_bom else raw
+    eol = "\r\n" if b"\r\n" in body else "\n"
+    lines = body.decode("utf-8", errors="replace").splitlines()
+
+    in_sec = False
+    sec_start = -1
+    sec_end = len(lines)
+    key_idx = -1
+    key_val = None
+    for idx, line in enumerate(lines):
+        sec, kv = _parse_ini_section_and_key(line)
+        if sec is not None:
+            if in_sec:
+                sec_end = idx
+                in_sec = False
+            if sec.lower() == section and sec_start < 0:
+                in_sec = True
+                sec_start = idx
+            continue
+        if in_sec and kv is not None and kv[0].lower() == key and key_idx < 0:
+            key_idx = idx
+            key_val = kv[1]
+
+    if key_idx < 0:
+        return "key_already_absent", expected, None
+    if key_val != expected_val:
+        return "preserved_user_modified", expected, None
+
+    new_lines = lines[:key_idx] + lines[key_idx + 1:]
+    if created_section and sec_start >= 0:
+        adj_end = sec_end - 1
+        sec_body = new_lines[sec_start + 1:adj_end]
+        if all(not ln.strip() for ln in sec_body):
+            del_start = sec_start
+            if del_start > 0 and not new_lines[del_start - 1].strip():
+                del_start -= 1
+            new_lines = new_lines[:del_start] + new_lines[adj_end:]
+
+    if action == "created" and all(not ln.strip() for ln in new_lines):
+        return "stage_file", expected, None
+
+    while new_lines and not new_lines[-1].strip() and (len(new_lines) >= 2 and not new_lines[-2].strip()):
+        new_lines.pop()
+    out_text = (eol.join(new_lines) + eol) if new_lines else ""
+    out_bytes = (b"\xef\xbb\xbf" if has_bom else b"") + out_text.encode("utf-8")
+    return "rewrite_file", expected, out_bytes
+
+
 def stage(results: Path, batch_name: str | None, dry_run: bool,
           staging_root: Path | None = None) -> int:
     global STAGING_ROOT
@@ -335,8 +435,11 @@ def stage(results: Path, batch_name: str | None, dry_run: bool,
     missing = [path for path in files if not path.exists() and not path.is_symlink()]
     present = [path for path in files if path.exists() or path.is_symlink()]
     dirs_present = [path for path in owned_dirs if path.is_dir()]
+    lod_guard = record.get("user_engine_lod_guard")
+    lod_status, lod_path, lod_rewritten = _plan_user_engine_lod_revert(win64, lod_guard)
+    lod_needs_action = lod_status in {"stage_file", "rewrite_file"}
 
-    if not present and not runtime_files and not runtime_dirs and not dirs_present:
+    if not present and not runtime_files and not runtime_dirs and not dirs_present and not lod_needs_action:
         raise SystemExit(f"拒绝暂存：账本内没有仍存在的本轮对象（{win64}）")
 
     traces = trace_inventory(results)
@@ -355,6 +458,12 @@ def stage(results: Path, batch_name: str | None, dry_run: bool,
             print(f"[dry-run] 将整目录暂存运行目录 {path}")
         for path in sorted(dirs_present, key=lambda x: len(x.parts), reverse=True):
             print(f"[dry-run] 将整目录暂存本轮目录 {path}")
+        if lod_status == "stage_file" and lod_path is not None:
+            print(f"[dry-run] 将暂存本轮新建的 LOD0 护航配置 {lod_path}")
+        elif lod_status == "rewrite_file" and lod_path is not None:
+            print(f"[dry-run] 将无损撤回 LOD0 护航配置项 {lod_path}")
+        elif lod_status == "preserved_user_modified" and lod_path is not None:
+            print(f"[dry-run] LOD0 护航配置已被用户修改，保持原样 {lod_path}")
         for path in missing:
             print(f"[dry-run] 账本记为已创建但当前不存在（跳过）{path}")
         for item in traces:
@@ -429,6 +538,29 @@ def stage(results: Path, batch_name: str | None, dry_run: bool,
         )
         shutil.move(str(path), str(staged))
 
+    lod_recovery_info = None
+    if lod_status == "stage_file" and lod_path is not None and lod_path.is_file():
+        staged = batch / "Client/Config/UserEngine.ini"
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        items.append({
+            "original": str(lod_path),
+            "staged": str(staged),
+            "kind": "user_engine_lod_guard_created",
+            "size": lod_path.stat().st_size,
+        })
+        shutil.move(str(lod_path), str(staged))
+        lod_recovery_info = {"status": "staged", "path": str(lod_path), "staged": str(staged)}
+    elif lod_status == "rewrite_file" and lod_path is not None and lod_rewritten is not None:
+        tmp = lod_path.parent / f".wwmi-lod-revert-{uuid.uuid4().hex[:12]}.tmp"
+        with tmp.open("xb") as handle:
+            handle.write(lod_rewritten)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, lod_path)
+        lod_recovery_info = {"status": "reverted_key", "path": str(lod_path)}
+    elif lod_status != "none":
+        lod_recovery_info = {"status": lod_status, "path": str(lod_path) if lod_path else None}
+
     manifest = {
         "batch": name,
         "created": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
@@ -442,6 +574,7 @@ def stage(results: Path, batch_name: str | None, dry_run: bool,
         "trace_files": traces,
         "adopted_not_in_watch": adopted,
         "skipped_ledger_missing": [str(p) for p in missing],
+        "user_engine_lod_guard": lod_recovery_info,
         "items": items,
     }
     with (batch / "manifest.json").open("x", encoding="utf-8") as handle:
@@ -468,6 +601,7 @@ def stage(results: Path, batch_name: str | None, dry_run: bool,
         "at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
         "items": len(items),
         "adopted_not_in_watch": [i["relative"] for i in adopted],
+        "user_engine_lod_guard": lod_recovery_info,
     }
     write_manifest(results / "deploy-manifest.json", record)
     print(f"源账本已记录恢复批次：{results / 'deploy-manifest.json'}")

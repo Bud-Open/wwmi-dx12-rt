@@ -40,6 +40,9 @@ from typing import Sequence
 STEAM_APPID = "3513350"
 TARGET_SHIPPING_EXE = "Client-Win64-Shipping.exe"
 BOOTSTRAP_FILES = ("dxgi.dll", "ReShade.ini")
+USER_ENGINE_LOD_SECTION = "ConsoleVariables"
+USER_ENGINE_LOD_KEY = "r.Kuro.SkeletalMesh.DistanceLODBaseFOV"
+USER_ENGINE_LOD_VALUE = "165"
 ACTIVE_STATES = ("installed", "installing", "rolling_back")
 PENDING_STATES = ("installing", "rolling_back")
 REQUIRED_PAYLOAD = (
@@ -133,6 +136,7 @@ MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 MAX_UNPACKED_BYTES = 128 * 1024 * 1024
 MAX_ARCHIVE_FILES = 1024
 MAX_REDIRECT_HOPS = 5
+MAX_RELEASE_NOTES_CHARS = 2400
 _WIN_RESERVED_NAMES = frozenset({
     "con", "prn", "aux", "nul",
     *(f"com{i}" for i in range(1, 10)),
@@ -307,6 +311,66 @@ def save_setup_prefs(base_root: Path, auto_check_updates: bool) -> dict:
     return prefs
 
 
+def normalize_release_notes(raw: object, *, max_chars: int = MAX_RELEASE_NOTES_CHARS) -> str:
+    """Validate and sanitize optional release notes text from update-manifest.json or GitHub API."""
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError(tr("更新清单更新说明字段无效", "Invalid release notes field in update manifest"))
+    text = raw.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "  ")
+    cleaned = "".join(ch for ch in text if ch == "\n" or (ord(ch) >= 32 and ord(ch) != 127))
+    lines = [line.rstrip() for line in cleaned.split("\n")]
+    out_lines: list[str] = []
+    blank_run = 0
+    for line in lines:
+        if not line.strip():
+            blank_run += 1
+            if out_lines and blank_run <= 1:
+                out_lines.append("")
+        else:
+            blank_run = 0
+            out_lines.append(line)
+    result = "\n".join(out_lines).strip()
+    if max_chars > 3 and len(result) > max_chars:
+        result = result[: max_chars - 3].rstrip() + "..."
+    return result
+
+
+def select_localized_release_notes(
+    notes_zh: str | None,
+    notes_en: str | None,
+    *,
+    zh: bool | None = None,
+) -> str:
+    """Pick localized release notes with automatic fallback to the other language if only one is present."""
+    use_zh = is_chinese_locale() if zh is None else bool(zh)
+    zh_txt = (notes_zh or "").strip()
+    en_txt = (notes_en or "").strip()
+    if use_zh:
+        return zh_txt or en_txt
+    return en_txt or zh_txt
+
+
+def first_release_note_line(notes: str | None, *, max_chars: int = 96) -> str:
+    """Extract a single-line highlight preview from multi-line release notes."""
+    if not notes:
+        return ""
+    for raw_line in notes.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        for prefix in ("- ", "* ", "• ", "· "):
+            if line.startswith(prefix):
+                line = line[len(prefix):].strip()
+                break
+        if not line:
+            continue
+        if max_chars > 3 and len(line) > max_chars:
+            return line[: max_chars - 3].rstrip() + "..."
+        return line
+    return ""
+
+
 def parse_update_manifest(
     data: dict,
     current_version: str | None,
@@ -330,6 +394,9 @@ def parse_update_manifest(
     if commit and not re.fullmatch(r"[0-9a-fA-F]{7,40}", commit):
         raise ValueError("更新清单 commit 哈希格式无效")
     published_at = str(data.get("published_at") or "").strip()
+    notes_zh = normalize_release_notes(data.get("notes_zh"))
+    notes_en = normalize_release_notes(data.get("notes_en"))
+    release_notes = select_localized_release_notes(notes_zh, notes_en)
     raw_rel_url = data.get("release_url")
     release_url = (
         raw_rel_url
@@ -422,6 +489,9 @@ def parse_update_manifest(
         "min_updater_protocol": min_proto,
         "release_url": release_url,
         "published_at": published_at,
+        "notes_zh": notes_zh,
+        "notes_en": notes_en,
+        "release_notes": release_notes,
         "asset_name": asset_name,
         "asset_format": expected_fmt,
         "asset_root": root_prefix,
@@ -480,6 +550,7 @@ def parse_github_release_payload(
             asset_digest = raw_digest.strip()
 
     cur_str = (current_version or "dev").strip() or "dev"
+    body_notes = normalize_release_notes(data.get("body")) if isinstance(data.get("body"), str) else ""
     return {
         "current_version": cur_str,
         "latest_version": latest_version,
@@ -489,6 +560,9 @@ def parse_github_release_payload(
         "asset_url": asset_url,
         "asset_digest": asset_digest,
         "published_at": published_at,
+        "notes_zh": "",
+        "notes_en": "",
+        "release_notes": body_notes,
     }
 
 
@@ -1368,6 +1442,8 @@ def load_install_ledger(base_root: Path) -> dict | None:
             _validate_slot_rel_path(ledger["active_slot"])
         if "previous_slot" in ledger and ledger["previous_slot"] is not None:
             _validate_slot_rel_path(ledger["previous_slot"])
+        if "user_engine_lod_guard" in ledger and ledger["user_engine_lod_guard"] is not None:
+            _validate_user_engine_lod_guard(ledger["user_engine_lod_guard"])
         return ledger
     except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
         raise RuntimeError(
@@ -2472,6 +2548,241 @@ def _split_addon_path_tokens(raw: str) -> list[str]:
     return out
 
 
+def _validate_user_engine_lod_guard(guard: object) -> dict:
+    if not isinstance(guard, dict):
+        raise ValueError("user_engine_lod_guard 必须为对象")
+    action = guard.get("action")
+    if action not in {"created", "appended_key", "untouched"}:
+        raise ValueError("user_engine_lod_guard.action 无效")
+    raw_path = guard.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip() or "\0" in raw_path:
+        raise ValueError("user_engine_lod_guard.path 无效")
+    gp = Path(raw_path)
+    if not gp.is_absolute() or ".." in gp.parts:
+        raise ValueError("user_engine_lod_guard.path 必须为绝对路径且不得包含 '..'")
+    for field_name in ("section", "key", "value"):
+        val = guard.get(field_name)
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"user_engine_lod_guard.{field_name} 无效")
+    if not isinstance(guard.get("created_section"), bool):
+        raise ValueError("user_engine_lod_guard.created_section 必须为布尔值")
+    return guard
+
+
+def user_engine_ini_path(win64_dir: Path) -> Path | None:
+    """Resolve <GameRoot>/Client/Config/UserEngine.ini for standard Client/Binaries/Win64 layouts."""
+    if win64_dir.name.lower() != "win64" or win64_dir.parent.name.lower() != "binaries":
+        return None
+    client_dir = win64_dir.parent.parent
+    if not client_dir.is_dir() or client_dir.is_symlink():
+        return None
+    config_dir = client_dir / "Config"
+    if config_dir.is_symlink():
+        return None
+    target = config_dir / "UserEngine.ini"
+    if target.is_symlink():
+        return None
+    return target
+
+
+def _parse_user_engine_line(line: str) -> tuple[str | None, tuple[str, str] | None]:
+    stripped = line.strip()
+    if not stripped or stripped.startswith(";") or stripped.startswith("#"):
+        return None, None
+    if stripped.startswith("[") and stripped.endswith("]") and len(stripped) >= 2:
+        return stripped[1:-1].strip(), None
+    if "=" in stripped:
+        k, v = stripped.split("=", 1)
+        return None, (k.strip(), v.strip())
+    return None, None
+
+
+def _same_lod_guard_path(a: Path, b: Path) -> bool:
+    if os.name == "nt":
+        return str(a).replace("/", "\\").lower() == str(b).replace("/", "\\").lower()
+    return a == b
+
+
+def _plan_user_engine_lod_edit(raw_bytes: bytes | None, *, default_crlf: bool = False) -> tuple[str, bool, bytes | None]:
+    """Losslessly add r.Kuro.SkeletalMesh.DistanceLODBaseFOV=165 under [ConsoleVariables] only if absent."""
+    default_eol = "\r\n" if default_crlf else "\n"
+    if raw_bytes is None:
+        text = f"{default_eol}[{USER_ENGINE_LOD_SECTION}]{default_eol}{USER_ENGINE_LOD_KEY}={USER_ENGINE_LOD_VALUE}{default_eol}"
+        return "created", True, text.encode("utf-8")
+
+    has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
+    body = raw_bytes[3:] if has_bom else raw_bytes
+    eol = "\r\n" if (b"\r\n" in body or (not body and default_crlf)) else "\n"
+    lines = body.decode("utf-8", errors="replace").splitlines()
+
+    sec_lower = USER_ENGINE_LOD_SECTION.lower()
+    key_lower = USER_ENGINE_LOD_KEY.lower()
+    in_target_sec = False
+    found_sec = False
+    sec_header_idx = -1
+    last_nonblank_in_sec = -1
+
+    for idx, line in enumerate(lines):
+        sec, kv = _parse_user_engine_line(line)
+        if sec is not None:
+            in_target_sec = (sec.lower() == sec_lower)
+            if in_target_sec and not found_sec:
+                found_sec = True
+                sec_header_idx = idx
+                last_nonblank_in_sec = idx
+            continue
+        if in_target_sec:
+            if kv is not None and kv[0].lower() == key_lower:
+                return "untouched", False, None
+            if line.strip():
+                last_nonblank_in_sec = idx
+
+    entry_line = f"{USER_ENGINE_LOD_KEY}={USER_ENGINE_LOD_VALUE}"
+    if found_sec:
+        insert_at = max(sec_header_idx, last_nonblank_in_sec) + 1
+        new_lines = lines[:insert_at] + [entry_line] + lines[insert_at:]
+        created_section = False
+    else:
+        new_lines = list(lines)
+        if new_lines and new_lines[-1].strip():
+            new_lines.append("")
+        new_lines.extend([f"[{USER_ENGINE_LOD_SECTION}]", entry_line])
+        created_section = True
+
+    out_text = eol.join(new_lines) + eol
+    out_bytes = (b"\xef\xbb\xbf" if has_bom else b"") + out_text.encode("utf-8")
+    return "appended_key", created_section, out_bytes
+
+
+def apply_user_engine_lod_guard(
+    win64_dir: Path,
+    inherited_guard: dict | None = None,
+    *,
+    default_crlf: bool = False,
+) -> dict | None:
+    """Ensure Client/Config/UserEngine.ini sets DistanceLODBaseFOV=165 without overwriting user settings."""
+    target = user_engine_ini_path(win64_dir)
+    if target is None:
+        return None
+    inherited_valid: dict | None = None
+    if isinstance(inherited_guard, dict):
+        try:
+            _validate_user_engine_lod_guard(inherited_guard)
+            if (
+                inherited_guard.get("action") in {"created", "appended_key"}
+                and _same_lod_guard_path(Path(inherited_guard["path"]), target)
+            ):
+                inherited_valid = dict(inherited_guard)
+        except ValueError:
+            inherited_valid = None
+
+    raw = target.read_bytes() if _regular_file(target) else None
+    action, created_section, new_bytes = _plan_user_engine_lod_edit(raw, default_crlf=default_crlf)
+    if action == "untouched":
+        if inherited_valid is not None:
+            return inherited_valid
+        return {
+            "path": str(target),
+            "action": "untouched",
+            "section": USER_ENGINE_LOD_SECTION,
+            "key": USER_ENGINE_LOD_KEY,
+            "value": USER_ENGINE_LOD_VALUE,
+            "created_section": False,
+        }
+    assert new_bytes is not None
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write(target, new_bytes)
+    return {
+        "path": str(target),
+        "action": action,
+        "section": USER_ENGINE_LOD_SECTION,
+        "key": USER_ENGINE_LOD_KEY,
+        "value": USER_ENGINE_LOD_VALUE,
+        "created_section": created_section,
+    }
+
+
+def plan_user_engine_lod_revert(win64_dir: Path, guard: dict | None) -> tuple[str, Path | None, bytes | None]:
+    """Plan lossless uninstall revert of UserEngine.ini LOD0 guard."""
+    if not isinstance(guard, dict) or guard.get("action") not in {"created", "appended_key"}:
+        return "untouched", None, None
+    expected = user_engine_ini_path(win64_dir)
+    if expected is None:
+        return "skipped_layout", None, None
+    raw_path = guard.get("path")
+    if not isinstance(raw_path, str) or not _same_lod_guard_path(Path(raw_path), expected):
+        return "skipped_path_mismatch", expected, None
+    if not _regular_file(expected):
+        return "already_absent", expected, None
+
+    section = str(guard.get("section") or USER_ENGINE_LOD_SECTION).lower()
+    key = str(guard.get("key") or USER_ENGINE_LOD_KEY).lower()
+    expected_val = str(guard.get("value") or USER_ENGINE_LOD_VALUE).strip()
+    created_section = bool(guard.get("created_section"))
+
+    raw = expected.read_bytes()
+    has_bom = raw.startswith(b"\xef\xbb\xbf")
+    body = raw[3:] if has_bom else raw
+    eol = "\r\n" if b"\r\n" in body else "\n"
+    lines = body.decode("utf-8", errors="replace").splitlines()
+
+    in_sec = False
+    sec_start = -1
+    sec_end = len(lines)
+    key_idx = -1
+    key_val: str | None = None
+    for idx, line in enumerate(lines):
+        sec, kv = _parse_user_engine_line(line)
+        if sec is not None:
+            if in_sec:
+                sec_end = idx
+                in_sec = False
+            if sec.lower() == section and sec_start < 0:
+                in_sec = True
+                sec_start = idx
+            continue
+        if in_sec and kv is not None and kv[0].lower() == key and key_idx < 0:
+            key_idx = idx
+            key_val = kv[1]
+
+    if key_idx < 0:
+        return "key_already_absent", expected, None
+    if key_val != expected_val:
+        return "preserved_user_modified", expected, None
+
+    new_lines = lines[:key_idx] + lines[key_idx + 1:]
+    if created_section and sec_start >= 0:
+        adj_end = sec_end - 1
+        sec_body = new_lines[sec_start + 1:adj_end]
+        if all(not ln.strip() for ln in sec_body):
+            del_start = sec_start
+            if del_start > 0 and not new_lines[del_start - 1].strip():
+                del_start -= 1
+            new_lines = new_lines[:del_start] + new_lines[adj_end:]
+
+    if guard["action"] == "created" and all(not ln.strip() for ln in new_lines):
+        return "stage_file", expected, None
+
+    while len(new_lines) >= 2 and not new_lines[-1].strip() and not new_lines[-2].strip():
+        new_lines.pop()
+    out_text = (eol.join(new_lines) + eol) if new_lines else ""
+    out_bytes = (b"\xef\xbb\xbf" if has_bom else b"") + out_text.encode("utf-8")
+    return "rewrite_file", expected, out_bytes
+
+
+def revert_user_engine_lod_guard(win64_dir: Path, guard: dict | None, stage_root: Path) -> dict | None:
+    status, target, out_bytes = plan_user_engine_lod_revert(win64_dir, guard)
+    if status == "untouched":
+        return None
+    if status == "stage_file" and target is not None and _regular_file(target):
+        batch = stage_files_for_removal([target], stage_root, "wwmi-dx12-uninstall-lod")
+        return {"status": "staged", "path": str(target), "staged_batch": str(batch)}
+    if status == "rewrite_file" and target is not None and out_bytes is not None:
+        _atomic_write(target, out_bytes)
+        return {"status": "reverted_key", "path": str(target)}
+    return {"status": status, "path": str(target) if target else None}
+
+
 def merge_external_reshade_ini(existing_text: str | None, addon_rel_path: str = "reshade-addons") -> str:
     """Preserve user ReShade.ini customizations across upgrades while routing AddonPath to active slot first."""
     clean_primary = addon_rel_path.replace("/", "\\").strip("\\") or "reshade-addons"
@@ -3501,6 +3812,23 @@ def install_mount(
                 raise
 
             # ---- Step 3: Commit B ownership and mark A migrated_to (never deleting A) ----
+            inherited_lod_guard: dict | None = None
+            if old_ledger and isinstance(old_ledger.get("user_engine_lod_guard"), dict):
+                inherited_lod_guard = old_ledger["user_engine_lod_guard"]
+            elif verified_owner is not None and isinstance(verified_owner.ledger.get("user_engine_lod_guard"), dict):
+                inherited_lod_guard = verified_owner.ledger["user_engine_lod_guard"]
+            try:
+                lod_guard = apply_user_engine_lod_guard(
+                    win64_dir,
+                    inherited_guard=inherited_lod_guard,
+                    default_crlf=(p_kind == "windows"),
+                )
+            except OSError as exc:
+                lod_guard = inherited_lod_guard
+                migration_warnings.append(tr(
+                    f"未能写入 Client/Config/UserEngine.ini LOD0 护航配置（不影响 Mod 启动，但技能拉镜时可能触发低模回退）：{exc}",
+                    f"Could not write Client/Config/UserEngine.ini LOD0 guard (Mod still works, but combat camera pull-back may trigger LOD1 fallback): {exc}",
+                ))
             ledger.pop("pending_id", None)
             ledger.pop("previous_owner", None)
             ledger.pop("recovery_dir", None)
@@ -3512,6 +3840,8 @@ def install_mount(
                 installed_at=_dt.datetime.now(_dt.timezone.utc).isoformat(),
                 install_mode=install_mode,
             )
+            if lod_guard is not None:
+                ledger["user_engine_lod_guard"] = lod_guard
             if preserved_upgraded_from is not None:
                 ledger["upgraded_from"] = preserved_upgraded_from
             _write_json(ledger_path, ledger)
@@ -3917,7 +4247,7 @@ def perform_self_update(
             "release_url": info["release_url"],
         }
     if dry_run:
-        return {
+        out = {
             "mode": "dry-run",
             "state": "update_available",
             "current_version": eff_cur,
@@ -3927,6 +4257,13 @@ def perform_self_update(
             "asset_sha256": info["asset_sha256"],
             "asset_url": info["asset_url"],
         }
+        if info.get("notes_zh"):
+            out["notes_zh"] = info["notes_zh"]
+        if info.get("notes_en"):
+            out["notes_en"] = info["notes_en"]
+        if info.get("release_notes"):
+            out["release_notes"] = info["release_notes"]
+        return out
 
     dl_dir = base_res / "runtime/staging" / f"dl-{uuid.uuid4().hex[:10]}"
     archive_path = dl_dir / info["asset_name"]
@@ -4349,6 +4686,10 @@ def rollback_mount(
                 restored_pending_id=commit_pending_id,
                 restored_at=_dt.datetime.now(_dt.timezone.utc).isoformat(),
             )
+            if not restored_ledger_a.get("user_engine_lod_guard"):
+                b_lod = ledger_b.get("user_engine_lod_guard")
+                if isinstance(b_lod, dict) and b_lod.get("action") in {"created", "appended_key"}:
+                    restored_ledger_a["user_engine_lod_guard"] = dict(b_lod)
             _write_json(_ledger_path(target_a), restored_ledger_a)
 
             final_b = dict(restore_b_installed)
@@ -4463,11 +4804,19 @@ def uninstall_mount(
             batch = None
             if to_remove:
                 batch = stage_files_for_removal(to_remove, stage_root, "wwmi-dx12-uninstall")
+            lod_reverted = None
+            try:
+                lod_reverted = revert_user_engine_lod_guard(win64, ledger.get("user_engine_lod_guard"), stage_root)
+            except OSError as exc:
+                lod_reverted = {"status": "error", "error": str(exc)}
             ledger.pop("pending_id", None)
             ledger.update(state="uninstalled", uninstalled_at=_dt.datetime.now(_dt.timezone.utc).isoformat(),
                           staged_batch=str(batch) if batch else None)
+            if lod_reverted is not None:
+                ledger["user_engine_lod_guard_reverted"] = lod_reverted
             _write_json(ledger_path, ledger)
             return {
                 "state": "uninstalled", "staged_count": len(to_remove), "staged_batch": ledger["staged_batch"],
                 "win64_dir": ledger["win64_dir"], "has_legacy_settings": bool(ledger.get("extra_managed_files")),
+                "user_engine_lod_guard_reverted": lod_reverted,
             }
