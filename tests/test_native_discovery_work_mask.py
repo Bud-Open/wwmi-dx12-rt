@@ -19,7 +19,7 @@ class NativeDiscoveryWorkMaskTest(unittest.TestCase):
     def test_settled_rest_proof_and_disabled_intent_filter(self) -> None:
         src = ROOT / "tests/test_native_discovery_work_mask.cpp"
         rt_pack = ROOT / "source/client/rt_pack.cpp"
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(prefix="wwmi-native-test-") as tmp:
             tmp_path = Path(tmp)
             stub_inc = tmp_path / "stub_inc"
             stub_inc.mkdir()
@@ -41,9 +41,16 @@ class NativeDiscoveryWorkMaskTest(unittest.TestCase):
             ]
             res = subprocess.run(cmd, capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, f"Compile failed:\n{res.stderr}")
-            run = subprocess.run([str(exe)], capture_output=True, text=True)
-            self.assertEqual(run.returncode, 0, f"Run failed:\n{run.stdout}\n{run.stderr}")
-            self.assertIn("OK: test_native_discovery_work_mask", run.stdout)
+            archive = tmp_path / "archive" / "profiles.v2"
+            for args in ([], ["--archive"]):
+                run = subprocess.run([str(exe), *args], cwd=tmp_path, capture_output=True, text=True, timeout=5)
+                self.assertEqual(run.returncode, 0, f"Run failed:\n{run.stdout}\n{run.stderr}")
+                self.assertIn("OK: test_native_discovery_work_mask", run.stdout)
+                self.assertEqual(archive.exists(), bool(args))
+            original = archive.read_bytes()
+            retry = subprocess.run([str(exe), "--archive"], cwd=tmp_path, timeout=5)
+            self.assertEqual(retry.returncode, 2)
+            self.assertEqual(archive.read_bytes(), original)
 
 
 if __name__ == "__main__":

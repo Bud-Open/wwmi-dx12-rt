@@ -403,8 +403,9 @@ void SetAddonDisabled(bool dis)
         g_addon_disabled.store(true, std::memory_order_release);
         const bool hold = wwmi::addon_disable_policy::ShouldHoldTexturesOnDisable(rt_blocked, faulted);
         const UnstampTally t = UnstampAll(hold ? TexHoldForRetry : nullptr);
-        logger::probe("A1: addon DISABLED (rt_blocked=%d faulted=%d hold=%d) -- %u stamped slot(s) given the game's texture back, and %u of %zu still "
+        logger::probe("%s (rt_blocked=%d faulted=%d hold=%d) -- %u stamped slot(s) given the game's texture back, and %u of %zu still "
                       "stamped in CPU-only heaps",
+            rt_blocked && !faulted ? "RT HANDOFF: non-RT path disabled" : "A1: addon DISABLED",
             (int)rt_blocked, (int)faulted, (int)hold, t.recorded, t.cpu_only, t.cpu_only_stamped);
     } else {
         // When the native descriptor publisher is live, OnNativeDescriptorWrite/Copy keeps

@@ -19,6 +19,10 @@ struct NativeMeshIntent {
     bool enabled=false;
     bool skip_only=false;
     std::vector<NativeIndexWindow> components;
+    bool pending_registration=false;
+    bool wants_discovery() const noexcept {
+        return pending_registration ? !enabled && !skip_only : enabled;
+    }
     bool matches(const NativeProfile &p) const {
         if(object_guid!=p.object_guid||content_hash!=p.content_hash||components.size()!=p.components.size())return false;
         if(p.partial&&!skip_only)return false;

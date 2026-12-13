@@ -179,23 +179,6 @@ static void RtClothTextureNames(RtClothPart& part,int mod){
             return false;
         });
 }
-static const char* RtIdentifyReason(unsigned n){
-    switch(n){
-    case WWMI_RT_IDENTIFY_OK:return "identified";
-    case WWMI_RT_IDENTIFY_QUERY:return "query_contract";
-    case WWMI_RT_IDENTIFY_DEVICE:return "device";
-    case WWMI_RT_IDENTIFY_INACTIVE:return "inactive";
-    case WWMI_RT_IDENTIFY_RECORDING:return "recording_unknown";
-    case WWMI_RT_IDENTIFY_RAW_SUBVIEW:return "no_live_blas_subview";
-    case WWMI_RT_IDENTIFY_VERTEX_RANGE:return "vertex_range";
-    case WWMI_RT_IDENTIFY_INDEX_RANGE:return "index_range";
-    case WWMI_RT_IDENTIFY_RESOURCE_KEYS:return "resource_key_mismatch";
-    case WWMI_RT_IDENTIFY_ORDER_PENDING:return "order_pending";
-    case WWMI_RT_IDENTIFY_AMBIGUOUS:return "ambiguous";
-    case WWMI_RT_IDENTIFY_SOURCE_EXPIRED:return "source_expired";
-    default:return "unknown";
-    }
-}
 static const char *RtExecutionName(RtDrawExecution execution){
     switch(execution){
     case RtDrawExecution::NativeSelected:return "native_selected";
@@ -232,7 +215,7 @@ static void RtClothLog(const std::vector<RtClothRow>& rows){
         const auto& d=r.receipt;
         if(d.struct_size){
             std::snprintf(line,sizeof(line),"RT-CLOTH identity seq=%llu decision=%s ordering=%u exact=%u client_record=%llu/%llu vb=%llx/%llu ib=%llx/%llu source=%u/%08x/%u content_window=%llx/%llu+%llu blas=%llx/%llu@%llx pose_order=%llu writer=%llx/%llu/%llu submits=%u queue=%llx fence=%llx value=%llu done=%llu candidate_write=%llu+%llu/%llu candidate_writer=%llx/%llu/%llu candidate_writer_submits=%u author_snapshot=%llu",
-                (unsigned long long)r.seq,RtIdentifyReason(d.reason),r.ordering,d.exact_matches,
+                (unsigned long long)r.seq,wwmi::rt_diag::identify_reason(d.reason),r.ordering,d.exact_matches,
                 (unsigned long long)d.consumer_creation,(unsigned long long)d.consumer_recording,
                 (unsigned long long)d.vertex_resource,(unsigned long long)d.vertex_creation,(unsigned long long)d.index_resource,(unsigned long long)d.index_creation,
                 d.object_guid,d.content_hash,d.component,(unsigned long long)d.content_resource,(unsigned long long)d.content_creation,(unsigned long long)d.content_offset,

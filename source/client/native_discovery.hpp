@@ -195,7 +195,21 @@ public:
     void note_skin(){++counters_.skin_seen;}
     void note_blas(){++counters_.blas_seen;}
     void note_failure(Failure f){if(f!=Failure::none){++counters_.rejected[unsigned(f)];counters_.last_failure=f;}}
-    void set_intents(const std::vector<NativeMeshIntent> &values){intents_=values;forced_=false;cached_interest_snap_=nullptr;}
+    void set_intents(const std::vector<NativeMeshIntent> &values){
+        intents_=values;forced_=false;cached_interest_snap_=nullptr;
+        // GPU readbacks may finish after disable or reload. Keep evidence
+        // across selection-only revisions, never across a withdrawn claim.
+        for(auto &b:builds_){
+            std::erase_if(b->intents,[&](const NativeMeshIntent &old){
+                return std::none_of(intents_.begin(),intents_.end(),[&](const NativeMeshIntent &now){
+                    return old.load_generation==now.load_generation&&old.mod_key==now.mod_key&&
+                        old.object_guid==now.object_guid&&old.content_hash==now.content_hash&&
+                        old.skip_only==now.skip_only&&old.components==now.components;
+                });
+            });
+        }
+        std::erase_if(builds_,[](const auto &b){return b->intents.empty();});
+    }
     void force(){forced_=true;cached_interest_snap_=nullptr;}
     bool interested()const{
         if(forced_)return !intents_.empty();
@@ -233,7 +247,10 @@ public:
     void submitted(Recording,std::uint64_t,std::uint64_t);
     void signalled(std::uint64_t,std::uint64_t,std::uint64_t,std::uint64_t);
     bool completed(std::uint64_t,std::uint64_t,std::uint64_t,std::vector<unsigned char>);
-    void publish();
+    // Only a newly proved, submitted mesh can wake first registration.
+    // Importing an archive or recognizing a layout alone is not presence.
+    struct Detection {std::uint64_t load_generation;unsigned object_guid,content_hash;};
+    std::vector<Detection> publish();
     struct Pending {std::size_t builds=0,bytes=0,writers=0,rest_candidates=0;};
     Pending pending_counts()const{return {builds_.size(),bytes_.size(),writers_.size(),rest_candidates_.size()};}
     bool has_active_before_work()const noexcept{
@@ -580,7 +597,8 @@ inline bool NativeDiscovery::resolve(Build &b,const NativeMeshIntent &intent,Nat
     out.partial=!exact_cover;
     return true;
 }
-inline void NativeDiscovery::publish(){
+inline std::vector<NativeDiscovery::Detection> NativeDiscovery::publish(){
+    std::vector<Detection> detected;
     for(auto &b:builds_)if(!b->published&&!b->discarded&&b->forwarded&&b->submissions==1){
         std::erase_if(b->intents,[&](const auto &i){return !pending(i);});
         if(b->intents.empty()){b->discarded=true;continue;}
@@ -632,7 +650,14 @@ inline void NativeDiscovery::publish(){
             continue;
         }
         if(std::any_of(candidates.begin(),candidates.end(),[&](const auto &p){return p.object_guid!=candidates.front().object_guid;})){b->discarded=true;note_failure(Failure::object_ambiguous);continue;}
-        for(const auto &p:candidates)if(registry_->publish(p).inserted)++counters_.published;
+        for(const auto &p:candidates)if(registry_->publish(p).inserted){
+            ++counters_.published;
+            const auto waiting=std::find_if(b->intents.begin(),b->intents.end(),[&](const auto &i){
+                return i.pending_registration&&i.matches(p);
+            });
+            if(waiting!=b->intents.end())
+                detected.push_back({waiting->load_generation,p.object_guid,p.content_hash});
+        }
         b->published=true;
     }
     std::erase_if(builds_,[](const auto &b){return b->published||b->discarded||b->submissions>1;});
@@ -644,6 +669,7 @@ inline void NativeDiscovery::publish(){
         for(auto &p:bytes_)if(p->point==ReadPoint::index_consumer)p->retired=true;
     }
     std::erase_if(bytes_,[](const auto &p){return !p->valid||(p->retired&&p.use_count()==1);});
+    return detected;
 }
 inline std::vector<std::pair<std::shared_ptr<NativeDiscovery::Bytes>,std::shared_ptr<const NativeProfile>>> NativeDiscovery::content_bindings(){
     std::vector<std::pair<std::shared_ptr<Bytes>,std::shared_ptr<const NativeProfile>>> out;const auto state=registry_->snapshot();

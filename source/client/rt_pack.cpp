@@ -5,6 +5,7 @@
 #include <cstring>
 #include <cwctype>
 #include <fstream>
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <limits>
@@ -26,6 +27,8 @@ std::wstring lower(std::wstring value){for(auto &c:value)c=wchar_t(towlower(c));
 NativeMeshIntent read_intent(const Blob &blob,const WWMI_RtModCatalog_v1 &h,const WWMI_RtMod_v1 &mod){
     NativeMeshIntent out;out.load_generation=h.load_generation;out.mod_key=mod.key;out.mod_revision=mod.revision;
     out.object_guid=mod.object_guid;out.enabled=(mod.flags&WWMI_RT_MOD_ENABLED)!=0;out.skip_only=(mod.flags&WWMI_RT_MOD_SKIP_ONLY)!=0;
+    out.pending_registration=(mod.flags&WWMI_RT_MOD_PENDING_REGISTRATION)!=0;
+    if(!out.wants_discovery())throw std::runtime_error("parsed Mod registration flags invalid");
     if(!out.object_guid||!mod.component_count||mod.component_count>4096)throw std::runtime_error("parsed Mod native intent bounds");
     const auto components=blob.array<WWMI_RtModComponent_v1>(mod.components_offset,mod.component_count);std::set<unsigned> ids;
     for(const auto &c:components){
@@ -172,25 +175,44 @@ PackCatalog PackSource::refresh(const PackCatalog &old) const {
     const auto native_state=registry_->snapshot();
     if(h.load_generation==old.load_generation&&h.revision==old.revision&&native_state->revision==old.native_revision)return old;
     PackCatalog next;next.load_generation=h.load_generation;next.revision=h.revision;next.native_revision=native_state->revision;
-    const auto mods=blob.array<WWMI_RtMod_v1>(h.mods_offset,h.mod_count);std::set<unsigned> ambiguous;
-    for(const auto &m:mods)if((m.flags&WWMI_RT_MOD_ENABLED)&&!(m.flags&WWMI_RT_MOD_SKIP_ONLY))if(std::count_if(mods.begin(),mods.end(),[&](const auto &v){return (v.flags&WWMI_RT_MOD_ENABLED)&&!(v.flags&WWMI_RT_MOD_SKIP_ONLY)&&v.object_guid==m.object_guid;})>1)ambiguous.insert(m.object_guid);
-    for(const auto &mod:mods){const auto name=blob.string(mod.namespace_offset,mod.namespace_bytes);std::string reason;
-        if(!(mod.flags&WWMI_RT_MOD_ENABLED))reason="Mod geometry disabled";
-        else{
-            try{next.intents.push_back(read_intent(blob,h,mod));}catch(const std::exception &e){reason=e.what();}
-            if(mod.flags&WWMI_RT_MOD_SKIP_ONLY)reason="auxiliary skip-only mesh";
-            else if(ambiguous.contains(mod.object_guid))reason="native fallback: multiple enabled Mods claim this game object";
-            else if(reason.empty()){const auto native=NativeProfileRegistry::resolve(native_state,next.intents.back());
-                if(native.match==NativeProfileRegistry::Match::ambiguous)reason="native fallback: game-object native mesh signature ambiguous";
-                else if(!native.profile)reason=mod.shapekey_vertex_count?"native fallback: Mod needs final ShapeKey positions and game-object native vertex profile":"native fallback: game-object native vertex profile unavailable";
-                else{const auto retained=std::find_if(old.packs.begin(),old.packs.end(),[&](const auto &p){return p->load_generation==h.load_generation&&p->key==mod.key&&p->revision==mod.revision&&p->native==native.profile;});
-                    if(retained!=old.packs.end())next.packs.push_back(*retained);
-                    else try{next.packs.push_back(build_pack(blob,h,mod,native.profile,resource_));}catch(const std::exception &e){reason=e.what();}
-                    if(reason.empty())reason=mod.shapekey_vertex_count?"loaded: final Mod ShapeKey position input required":(!next.packs.back()->rest_skinning_known?"loaded: final positions required for unresolved canonical bone mapping":"loaded: engine resources and evaluated draw selection");
-                }
-            }
+    const auto mods=blob.array<WWMI_RtMod_v1>(h.mods_offset,h.mod_count);
+    // Count only actual authors, and only for the same native content. Two
+    // variants can share both the object number and every index window.
+    std::map<std::pair<unsigned,unsigned>,unsigned> claims;
+    std::vector<size_t> intent_rows;
+    for(size_t row=0;row<mods.size();++row){
+        const auto &mod=mods[row];
+        auto &reason=next.status.emplace_back(PackStatus{mod.key,blob.string(mod.namespace_offset,mod.namespace_bytes),{}}).reason;
+        if(!(mod.flags&(WWMI_RT_MOD_ENABLED|WWMI_RT_MOD_PENDING_REGISTRATION))){
+            reason="Mod geometry disabled";
+            continue;
         }
-        next.status.push_back({mod.key,name,std::move(reason)});
+        try{next.intents.push_back(read_intent(blob,h,mod));}
+        catch(const std::exception &e){reason=e.what();continue;}
+        intent_rows.push_back(row);
+        const auto &intent=next.intents.back();
+        if(intent.pending_registration)reason="waiting for native detection before Mod registration";
+        else if(intent.skip_only)reason="auxiliary skip-only mesh";
+        else ++claims[{intent.object_guid,intent.content_hash}];
+    }
+    for(size_t i=0;i<next.intents.size();++i){
+        const auto &intent=next.intents[i];
+        if(!intent.enabled||intent.skip_only)continue;
+        const auto &mod=mods[intent_rows[i]];
+        auto &reason=next.status[intent_rows[i]].reason;
+        if(claims.at({intent.object_guid,intent.content_hash})>1){
+            reason="native fallback: multiple enabled Mods claim this game object";
+            continue;
+        }
+        const auto native=NativeProfileRegistry::resolve(native_state,intent);
+        if(native.match==NativeProfileRegistry::Match::ambiguous)reason="native fallback: game-object native mesh signature ambiguous";
+        else if(!native.profile)reason=mod.shapekey_vertex_count?"native fallback: Mod needs final ShapeKey positions and game-object native vertex profile":"native fallback: game-object native vertex profile unavailable";
+        else{
+            const auto retained=std::find_if(old.packs.begin(),old.packs.end(),[&](const auto &p){return p->load_generation==h.load_generation&&p->key==mod.key&&p->revision==mod.revision&&p->native==native.profile;});
+            if(retained!=old.packs.end())next.packs.push_back(*retained);
+            else try{next.packs.push_back(build_pack(blob,h,mod,native.profile,resource_));}catch(const std::exception &e){reason=e.what();}
+            if(reason.empty())reason=mod.shapekey_vertex_count?"loaded: final Mod ShapeKey position input required":(!next.packs.back()->rest_skinning_known?"loaded: final positions required for unresolved canonical bone mapping":"loaded: engine resources and evaluated draw selection");
+        }
     }
     return next;
 }

@@ -12,6 +12,7 @@
 #include "rt_author_position_origin.hpp"
 #include <cmath>
 #include "rt_draw_identity_receipt.h"
+#include "rt_diagnostics.hpp"
 #include "rt_torso_ps.h"
 #include "rt_native_binding_restore.h"
 #include "wwmi_compute_state.h"
@@ -212,6 +213,7 @@ static void RtVisibleFieldStop();
 // active mod on detach and at most once every 15 seconds when counts advance.
 struct RtGateModCounters {
     std::atomic<uint64_t> pre_shape{0}, pre_views{0}, pre_ia{0}, id_fail{0};
+    std::atomic<uint64_t> registration_wait{0}; // subset of native_pass; no author work was requested
     std::atomic<uint64_t> id_reason[12]{};
     std::atomic<uint64_t> id_comp[8]{};
     std::atomic<uint64_t> early[4]{};   // 5:admit, 6:depth/rtv, 7:restore, 8:palette
@@ -244,6 +246,7 @@ void RtResetGateCounts() noexcept {
         c.pre_shape.store(0,std::memory_order_relaxed);
         c.pre_views.store(0,std::memory_order_relaxed);
         c.pre_ia.store(0,std::memory_order_relaxed);
+        c.registration_wait.store(0,std::memory_order_relaxed);
         c.id_fail.store(0,std::memory_order_relaxed);
         for(auto& v:c.id_reason)v.store(0,std::memory_order_relaxed);
         for(auto& v:c.id_comp)v.store(0,std::memory_order_relaxed);
@@ -283,20 +286,23 @@ static void RtGateEmitSummary(bool force) noexcept {
         const auto& c=g_rt_gate_counts[m];
         if(!c.snapshot_total())continue;
         const uint32_t guid=(m<int(g_geomods.size()))?g_geomods[m].mod.object_guid:0u;
+        wwmi::rt_diag::MissCounts misses{};
+        static_assert(misses.size()==std::extent_v<decltype(c.id_reason)>);
+        for(unsigned i=0;i<misses.size();++i)misses[i]=L(c.id_reason[i]);
+        const auto names=wwmi::rt_diag::describe_misses(misses);
         logger::probe("RT-GATE-SUMMARY phase=%s mod=%d guid=%u pre=%llu/%llu/%llu id_fail=%llu "
             "id_reasons=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu "
             "id_comps=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu "
             "early5678=%llu,%llu,%llu,%llu refuse=%llu,%llu,%llu,%llu,%llu "
-            "ok_priv=%llu ok_hyb=%llu ok_hid=%llu native=%llu plan_viol=%llu",
+            "ok_priv=%llu ok_hyb=%llu ok_hid=%llu native=%llu plan_viol=%llu id_misses=%s registration_wait=%llu",
             force?"detach":"periodic",m+1,guid,L(c.pre_shape),L(c.pre_views),L(c.pre_ia),L(c.id_fail),
-            L(c.id_reason[0]),L(c.id_reason[1]),L(c.id_reason[2]),L(c.id_reason[3]),
-            L(c.id_reason[4]),L(c.id_reason[5]),L(c.id_reason[6]),L(c.id_reason[7]),
-            L(c.id_reason[8]),L(c.id_reason[9]),L(c.id_reason[10]),L(c.id_reason[11]),
+            misses[0],misses[1],misses[2],misses[3],misses[4],misses[5],
+            misses[6],misses[7],misses[8],misses[9],misses[10],misses[11],
             L(c.id_comp[0]),L(c.id_comp[1]),L(c.id_comp[2]),L(c.id_comp[3]),
             L(c.id_comp[4]),L(c.id_comp[5]),L(c.id_comp[6]),L(c.id_comp[7]),
             L(c.early[0]),L(c.early[1]),L(c.early[2]),L(c.early[3]),
             L(c.refuse[0]),L(c.refuse[1]),L(c.refuse[2]),L(c.refuse[3]),L(c.refuse[4]),
-            L(c.ok_priv),L(c.ok_hyb),L(c.ok_hid),L(c.native_pass),L(c.plan_viol));
+            L(c.ok_priv),L(c.ok_hyb),L(c.ok_hid),L(c.native_pass),L(c.plan_viol),names.data(),L(c.registration_wait));
     }
 }
 
@@ -475,6 +481,27 @@ static RtDrawOutcome RtSelectGpuSkinDraw(reshade::api::command_list *list,uint32
     if(!shape_ok&&field_state.load(std::memory_order_relaxed)!=1)return {};
     const uint64_t fc_key=FirstCountKey(first,count);
     auto slot=g_first_to_comp.find(fc_key);if(slot==g_first_to_comp.end())return {};
+    // A waiting Mod has no draw recipe yet. Leave the original draw alone:
+    // submitted discovery and live BLAS selection signal presence independently
+    // of raster admission. Never shortcut a shared window with an active peer.
+    const auto waiting=[](int idx){
+        const auto &mc=g_merged_comps[idx];
+        return !mc.vanilla&&!mc.hide&&mc.mod_id>=0&&mc.mod_id<int(g_geomods.size())&&
+            g_geomods[mc.mod_id].rt_registration_pending.load(std::memory_order_acquire);
+    };
+    const auto registration_native=[](int idx){
+        if(auto *c=RtGateCountFor(g_merged_comps[idx].mod_id)){
+            c->registration_wait.fetch_add(1,std::memory_order_relaxed);
+            c->native_pass.fetch_add(1,std::memory_order_relaxed);
+        }
+        RtGateEmitSummary(false);
+        return RtDrawOutcome{RtDrawExecution::NativeSelected,false};
+    };
+    if(waiting(slot->second)){
+        const auto shared=g_first_to_shared.find(fc_key);
+        if(shared==g_first_to_shared.end()||std::all_of(shared->second.begin(),shared->second.end(),waiting))
+            return registration_native(slot->second);
+    }
     rt_phase_cpu::Scope gate_cpu(rt_phase_cpu::rt_gate_select);
     const bool gate_active=gate_cpu.ticket.start!=0;
     rt_phase_cpu::GateActiveGuard gate_flag(gate_active);
@@ -592,6 +619,9 @@ static RtDrawOutcome RtSelectGpuSkinDraw(reshade::api::command_list *list,uint32
         }
     }
     auto& head=g_merged_comps[head_slot];
+    if(section_matches(head_slot)&&waiting(head_slot)&&
+       std::all_of(head.run_order.begin(),head.run_order.end(),waiting))
+        return registration_native(head_slot);
     if(section_matches(head_slot)&&g_geomods[head.mod_id].aux_skip_only){
         const bool skipped=RtEvalAuxSkipForHash(list,fc_key,head_slot,target.content_hash,first,count,instances,first_instance,g.gfx_pso,"blas");
         field.key.path=skipped?7:6;

@@ -1,5 +1,6 @@
 #include "log.h"
 #include "log_event_policy.hpp"
+#include "rt_diagnostics.hpp"
 #include <string>
 #include <atomic>
 #include <unordered_map>
@@ -250,4 +251,34 @@ void report(_Printf_format_string_ const char* fmt, ...)
     vwrite(fmt, args, false);
     va_end(args);
 }
+}
+
+// The RT pack borrows this sink only while it owns a reference to this DLL.
+// Do not call into either the pack or ReShade from here: discovery may hold
+// the device lock. Use the session writer for path redaction and rate limits.
+extern "C" __declspec(dllexport) void WWMI_RtLogDiagnostic_v1(const char* data, std::uint32_t bytes) noexcept
+{
+    using namespace wwmi::rt_diag;
+    if (!data || bytes > max_bytes) return;
+    const std::string_view line(data, bytes);
+    switch (route(line, logger::enabled(1))) {
+    case Route::capability:
+    case Route::discovery: {
+        constexpr std::string_view prefix = "RT-NATIVE-DISCOVERY ";
+        const auto rest = line.substr(prefix.size());
+        logger::event("RT-NATIVE-DISCOVERY %.*s", int(rest.size()), rest.data());
+        break;
+    }
+    case Route::mod: {
+        // Catalog refresh can report many mods; keep its rate limit separate.
+        const auto rest = line.substr(sizeof("RT Mod ") - 1);
+        logger::event("RT Mod %.*s", int(rest.size()), rest.data());
+        break;
+    }
+    case Route::detail:
+        logger::event("%.*s", int(bytes), data);
+        break;
+    case Route::ignore:
+        break;
+    }
 }

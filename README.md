@@ -8,13 +8,13 @@
 
 An open-source WWMI-compatible DX12 runtime and installer for *Wuthering Waves*, built on [wwmi-dx12](https://github.com/lekarsenten/wwmi-dx12) and [ReShade](https://github.com/crosire/reshade). It loads supported WWMI character mods with hardware ray tracing off or on. **DX12 is required; ray tracing, frame generation and UHD are optional.** The project ships runtime components and setup tools, not game assets or character mods.
 
-Current release: [v1.0.10](https://github.com/Bud-Open/wwmi-dx12-rt/releases/tag/v1.0.10).
+Current release: [v1.0.11](https://github.com/Bud-Open/wwmi-dx12-rt/releases/tag/v1.0.11).
 
 ## Key Features
 
 - **DX12 raster and hardware ray tracing:** The RT pack adds hybrid raster and DXR support for compatible mod draws. If a replacement cannot be selected safely, affected passes can use the original game draw; a mod that looks right in the main view may still use original geometry in some RT effects.
 - **WWMI mod loading and texture matching:** Use an existing WWMI tree with `d3dx.ini`, `Core/WWMI/` and `Mods/`. Route 3 uses texture structure and visual evidence to help recover matches after resource-pack or game updates. A23 enables supported `[Filter]` / `dHash` matching and WWMI 1.2.2 texture queries; it is on by default. Mods that depend on DX11-specific behavior can still need changes.
-- **In-game controls:** `Home` opens ReShade; find **WWMI-DX12** in the add-ons panel. `F6` toggles A1 (bypass the add-on with RT off, disable mods with RT on). `F10` reloads mod definitions. **A4 Decensor** disables the close-camera fade on supported draws, including stock and modded characters. In v1.0.10 it covers RT on and off; it is not a blur or mosaic filter.
+- **In-game controls:** `Home` opens ReShade; find **WWMI-DX12** in the add-ons panel. `F6` toggles A1 (bypass the add-on with RT off, disable mods with RT on). `F10` reloads mod definitions. **A4 Decensor** disables the close-camera fade on supported draws, including stock and modded characters. Since v1.0.10 it works with RT on or off; it is not a blur or mosaic filter.
 - **External install and updates:** Setup mounts the paired `dxgi.dll` and a `ReShade.ini` redirect in `Client/Binaries/Win64/`. Add-ons, caches and diagnostic logs normally live in the external runtime folder. From v1.0.10, setup can also add the LOD0 helper in `Client/Config/UserEngine.ini` if the key is absent. It preserves an existing value and only reverts its own tracked change. The game plug-ins do not check for updates; Setup optionally checks GitHub, verifies the archive and can roll back when a previous slot or mount is available.
 
 ## Prerequisites
@@ -30,7 +30,7 @@ Current release: [v1.0.10](https://github.com/Bud-Open/wwmi-dx12-rt/releases/tag
 | **SD / low character detail** | Compatibility varies. Mods that target high-detail meshes may fail to match when the game switches to lower LODs. Keep character detail high when troubleshooting. |
 | **RT / DLSS Frame Generation** | Use the game's graphics options. Availability and frame-generation modes depend on your game, GPU, driver and Proton version; the mod runtime does not unlock them. No custom DLSS environment variables are needed for mod loading. |
 
-For v1.0.10, the A4 on/off comparison was tested locally on Linux/Proton with DX12 and UHD, with RT off and on. Windows official-launcher feedback for this fix is tracked in [Issue #3](https://github.com/Bud-Open/wwmi-dx12-rt/issues/3). Mod compatibility can change with game updates, mod revisions and the scene or character form being drawn.
+v1.0.11 fixes a first-load issue that could leave character mods invisible with RT on. Local tests on Linux/Proton with DX12, UHD and RT covered 11 mods on the character screen and front and back views of 9 of them in the open world. The Windows retest for Carlotta is tracked in [Issue #3](https://github.com/Bud-Open/wwmi-dx12-rt/issues/3). Mod compatibility can change with game updates, mod revisions and the scene or character form being drawn.
 
 ## Quick Start & Uninstall
 
@@ -77,13 +77,18 @@ Close the game before installing, updating, rolling back or uninstalling. Downlo
 ## Troubleshooting & FAQ
 
 - **Mods are missing:** Use DX12 and turn off any DX11 launch option. On Proton, check the `dxgi` override. Open the ReShade overlay with `Home`, find **WWMI-DX12**, confirm **A1** is unchecked and check the active-mod count. The green `DX12 Ray Tracing + Hybrid Raster active` line is expected only when the RT pack is active; mods also run with RT off. Verify that the selected WWMI folder contains `d3dx.ini`, `Core/WWMI/WuWa-Model-Importer.ini` and your `Mods/` directory.
+- **An entire mod disappears only with RT on:** Close the game completely, update to v1.0.11 or later and restart with the same RT preset. If the mod is still missing, capture a startup log as described below.
 - **A4 makes no difference:** Use v1.0.10 or later. Move the camera close enough for the stock fade to appear with A4 off, then switch A4 on in the same spot. The DX12 control is the **A4** checkbox, not RabbitFX's DX11 backslash shortcut. If the difference is still missing or the body disappears, follow the reporting steps below.
 - **Some pieces look vanilla only with RT on:** If you changed the hybrid skinning mode to `exact`, first try `skin_mode=base` under `[wwmi-dx12]` in the active `wwmi_dx12.ini` and restart the game. With `exact`, a draw can keep the game's appearance when the required deformation data is unavailable. This is separate from A4.
 - **Setup refuses to overwrite `dxgi.dll` or `ReShade.ini`:** Uninstall a previous mount through its original setup if available. Otherwise identify and back up the existing files before moving them. Keep the project's paired `dxgi.dll`; a stock ReShade DLL is not a drop-in replacement. Other `*.addon64` plug-ins can be placed in the external `reshade-addons/` folder, but compatibility varies. Temporarily disable them when isolating a conflict.
 - **Some textures are wrong after a game or resource-pack update:** Route 3 can learn updated matches during gameplay. See [texture migration and seed tools](./tools/README.md) when the match stays wrong.
 - **Logs and updates:** With a release install, look in the active external runtime root under `runtime/logs/` and `runtime/cache/`. On Linux, use `./wwmi-dx12-setup doctor` to identify the active mount. The game add-ons do not check for updates; Setup's GitHub checks can be turned off in **More → Auto-check updates on launch**, or with `./wwmi-dx12-setup auto-check off`.
 
-When [reporting an issue](https://github.com/Bud-Open/wwmi-dx12-rt/issues), include the release version, Windows or Proton version, launcher, RT and frame-generation settings, resource pack, and whether the problem occurs on a stock or modded character. For mods, include the mod name and link if shareable. For a reproducible rendering problem, enable **A2**, set **A3** to level **1**, reproduce once, and attach the newest `wwmi_dx12_candidate-*.log`. You can redact personal paths.
+When [reporting an issue](https://github.com/Bud-Open/wwmi-dx12-rt/issues), include the release version, Windows or Proton version, launcher, RT preset and frame-generation settings, resource pack, and whether the problem occurs on a stock or modded character. For mods, include the mod name and link if shareable.
+
+**Capture a rendering log:** Enable **A2** and set **A3** to **1**. For RT-only problems, keep the affected preset and restart the game to capture mesh discovery from startup. Reproduce once, exit normally and attach the newest `wwmi_dx12_candidate-*.log` from `runtime/logs/`. You can redact personal paths.
+
+Starting with **v1.0.11**, the paired add-ons include RT mesh discovery and match failures in that log even when ReShade logging is off. On **v1.0.10**, if a maintainer also asks for `ReShade.log`, close the game and temporarily set `Logging=1` under `[INSTALL]` in the **external installation folder's** `ReShade.ini` (not the game's `Win64` folder). After reproducing and exiting, collect `ReShade.log` next to that INI and the candidate log from the same run before launching again, then restore the original setting.
 
 ---
 

@@ -8,13 +8,13 @@
 
 面向《鸣潮》的开源 WWMI 兼容运行时和安装器，基于 [wwmi-dx12](https://github.com/lekarsenten/wwmi-dx12) 与 [ReShade](https://github.com/crosire/reshade)。支持在开启或关闭硬件光追时加载兼容的 WWMI 角色 Mod。**必须使用 DX12；光追、帧生成和 UHD 都是可选项。** 本项目只提供运行组件和安装工具，游戏资产和角色 Mod 需另外准备。
 
-当前发行版：[v1.0.10](https://github.com/Bud-Open/wwmi-dx12-rt/releases/tag/v1.0.10)。
+当前发行版：[v1.0.11](https://github.com/Bud-Open/wwmi-dx12-rt/releases/tag/v1.0.11)。
 
 ## 核心特性
 
 - **DX12 光栅与硬件光追**：光追组件为符合条件的 Mod 绘制提供混合光栅与 DXR 支持。某个渲染环节无法可靠替换时，可以保留游戏原本的绘制；主画面里的 Mod 正常，部分光追效果仍可能使用原版模型。
 - **WWMI Mod 与贴图匹配**：可读取现有的 WWMI 目录，包括 `d3dx.ini`、`Core/WWMI/` 和 `Mods/`。切换画质包或游戏更新后，Route 3 会结合纹理结构与视觉特征尝试找回贴图匹配。A23 默认开启，提供已支持的 `[Filter]`、`dHash` 匹配和 WWMI 1.2.2 贴图查询。依赖 DX11 特有行为的 Mod 可能需要适配。
-- **游戏内操作**：按 `Home` 打开 ReShade，在插件面板找到 **WWMI-DX12**。`F6` 切换 A1（关光追时旁路插件，开光追时关闭 Mod），`F10` 重新读取 Mod 定义。**A4 Decensor** 用来关闭拉近镜头时的角色淡出，v1.0.10 覆盖光追开关两种模式，适用于原版和 Mod 角色；它不处理模糊或马赛克。
+- **游戏内操作**：按 `Home` 打开 ReShade，在插件面板找到 **WWMI-DX12**。`F6` 切换 A1（关光追时旁路插件，开光追时关闭 Mod），`F10` 重新读取 Mod 定义。**A4 Decensor** 用来关闭拉近镜头时的角色淡出，从 v1.0.10 起覆盖光追开关两种模式，适用于原版和 Mod 角色；它不处理模糊或马赛克。
 - **外部挂载与更新**：安装器在 `Client/Binaries/Win64/` 放置配套的 `dxgi.dll` 和用于跳转的 `ReShade.ini`；插件、缓存、诊断日志通常放在外部运行目录。从 v1.0.10 起，安装器还会在 `Client/Config/UserEngine.ini` 缺少 LOD0 参数时补上该项，已有值会保留，还原时只处理安装器自己记录的改动。游戏插件自身不检查更新；安装器可选检查 GitHub、校验下载包，并在有旧槽位或旧挂载时回滚。
 
 ## 使用前准备
@@ -30,7 +30,7 @@
 | **SD / 低角色精细度** | 兼容情况因 Mod 而异。只针对高细节网格制作的 Mod，在游戏切到低细节网格后可能失效。排查时先把角色精细度调高。 |
 | **光追 / DLSS 帧生成** | 在游戏内调节。可用功能和倍率由游戏、GPU、驱动和 Proton 版本决定，Mod 运行时不会解锁这些功能。加载 Mod 无需额外设置 DLSS 环境变量。 |
 
-v1.0.10 的 A4 已在本机 Linux/Proton、DX12、UHD 下分别开关光追做过对照。Windows 官方启动器的复测反馈见 [Issue #3](https://github.com/Bud-Open/wwmi-dx12-rt/issues/3)。皮肤表现会随游戏补丁、Mod 版本、场景和角色形态变化。
+v1.0.11 修复了部分角色 Mod 首次在光追模式下加载时不显示的问题。本机在 Linux/Proton、DX12、UHD、开启光追的环境下验证了 11 套皮肤的角色界面，其中 9 套还检查了大世界正反面。Windows 官方启动器下的珂莱塔复测见 [Issue #3](https://github.com/Bud-Open/wwmi-dx12-rt/issues/3)。皮肤表现会随游戏补丁、Mod 版本、场景和角色形态变化。
 
 ## 快速安装与卸载指南
 
@@ -77,13 +77,18 @@ v1.0.10 的 A4 已在本机 Linux/Proton、DX12、UHD 下分别开关光追做�
 ## 常见问题排查（FAQ）
 
 - **进游戏还是原版皮肤**：确认使用 DX12，去掉 DX11 启动选项。Proton 用户检查 `dxgi` 覆盖。游戏内按 `Home`，找到 **WWMI-DX12**，确认 **A1** 未勾选并查看已加载 Mod 数量。绿色的 `DX12 Ray Tracing + Hybrid Raster active` 只在光追组件启用时出现；关光追照样可以用 Mod。检查安装器选中的 WWMI 目录是否包含 `d3dx.ini`、`Core/WWMI/WuWa-Model-Importer.ini` 和你的 `Mods/`。
+- **关光追正常，开光追后整套皮肤不显示**：先将游戏完全退出，更新到 v1.0.11 或更新版，再以相同光追档位启动。若仍不显示，按下方步骤采集启动日志。
 - **A4 开关没区别**：请用 v1.0.10 或更新版。先关闭 A4，把镜头拉近到角色会淡出的位置，再原地打开 A4 对照。DX12 用面板上的 **A4**，不是 RabbitFX 在 DX11 下用的反斜杠快捷键。如果开着仍会淡出，或出现身体消失，按下方步骤反馈。
 - **只在开光追时局部变回原皮**：如果改过混合蒙皮模式，先在当前生效的 `wwmi_dx12.ini` 里把 `[wwmi-dx12]` 下的 `skin_mode` 设回 `base`，再重启游戏。在缺少精确形变数据时，`exact` 会让部分绘制保留原版外观。这跟 A4 的镜头淡出是两回事。
 - **安装器拒绝覆盖 `dxgi.dll` 或 `ReShade.ini`**：有旧挂载时优先用原来的安装器卸载；否则先辨认并备份现有文件，再移动。项目使用配套的 `dxgi.dll`，原版 ReShade DLL 不能直接替换。其他 `*.addon64` 可放在外部 `reshade-addons/`，但兼容性因插件而异。出现冲突时先暂时停用第三方插件做对照。
 - **更新游戏或更换画质包后贴图错位**：Route 3 可以在游戏运行时重新学习匹配。若持续错位，参考[贴图迁移和种子工具](./tools/README.md)。
 - **日志、缓存和更新**：发行包安装后，日志和缓存分别在当前生效的外部运行目录下的 `runtime/logs/` 和 `runtime/cache/`。Linux 可用 `./wwmi-dx12-setup doctor` 查看当前挂载。游戏插件自身不检查更新；安装器的 GitHub 检查可在「更多操作 → 启动时自动检查更新」或用 `./wwmi-dx12-setup auto-check off` 关闭。
 
-[提交 Issue](https://github.com/Bud-Open/wwmi-dx12-rt/issues) 时请注明项目版本、Windows 或 Proton 版本、启动器、光追和帧生成设置、资源包，以及异常出现在原版角色还是 Mod 角色。涉及 Mod 时，请附上名称和能公开的链接。渲染问题若能复现，打开 **A2**，将 **A3** 设为 **1**，复现一次并附上最新的 `wwmi_dx12_candidate-*.log`。日志里的个人路径可先打码。
+[提交 Issue](https://github.com/Bud-Open/wwmi-dx12-rt/issues) 时请注明项目版本、Windows 或 Proton 版本、启动器、光追档位和帧生成设置、资源包，以及异常出现在原版角色还是 Mod 角色。涉及 Mod 时，请附上名称和能公开的链接。
+
+**采集渲染日志**：打开 **A2**，将 **A3** 设为 **1**。如果只在开光追时出错，保留出问题的光追档位，重启游戏以记录启动时的网格识别过程。复现一次，正常退出，附上 `runtime/logs/` 下最新的 `wwmi_dx12_candidate-*.log`。个人路径可先打码。
+
+从 **v1.0.11** 起，配套插件会把光追网格发现和匹配失败原因写入同一份日志，无需开启 ReShade 日志。使用 **v1.0.10** 时，若维护者还需要 `ReShade.log`，请先退出游戏，将**外部安装目录**（不是游戏 `Win64`）下 `ReShade.ini` 的 `[INSTALL]` → `Logging` 临时设为 `1`。复现并退出后，在下次启动前取出同目录的 `ReShade.log` 和同一次运行的主日志，再恢复原设置。
 
 ---
 

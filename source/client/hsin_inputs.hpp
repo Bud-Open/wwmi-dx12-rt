@@ -23,6 +23,9 @@
 namespace hsin_rt {
 namespace api=reshade::api;
 namespace skin=wwmi::observe::skin_input;
+// Only for bounded native discovery and draw identity diagnostics.
+void log_rt_diagnostic(reshade::log::level level, const char *message);
+
 // The eventual add-on callbacks forward to this one device-local collector.
 // No disk writer, sampling window, hash lookup that queues GPU work, or Mod draw.
 class InputCollector {
@@ -199,6 +202,7 @@ class InputCollector {
     };
     std::vector<ProvedMeshIb> proved_mesh_ibs_;
     std::set<std::pair<std::uint32_t,unsigned>> synth_diag_logged_;
+    std::uint64_t raw_miss_states_=0; // one sample per evidence state, under mutex_
     struct AuxSkinWriter {
         ResourceKey output;std::uint64_t output_base=0,output_offset=0,output_bytes=0;
         ResourceKey rest;std::uint64_t rest_offset=0,rest_bytes=0;
@@ -270,23 +274,23 @@ public:
     void native_submission_started(Recording);
     void native_signalled(std::uint64_t,std::uint64_t,std::uint64_t,std::uint64_t);
     bool native_completed(std::uint64_t,std::uint64_t,std::uint64_t,std::vector<unsigned char>);
-    void publish_discovery();
+    std::vector<NativeDiscovery::Detection> publish_discovery();
     NativeDiscovery::Diagnostics native_diagnostics(){std::lock_guard lock(mutex_);return discovery_.diagnostics();}
     void enable_author_history(){author_history_=true;} // before this device's Runtime is published
     std::uint64_t history_revision()const noexcept{return history_revision_.load(std::memory_order_relaxed);}
     void set_packs(const std::vector<std::shared_ptr<const ModPack>> &packs){std::lock_guard lock(mutex_);packs_=packs;}
     void set_catalog(const PackCatalog &catalog){
         std::lock_guard lock(mutex_);packs_=catalog.packs;intents_=catalog.intents;
-        std::vector<NativeMeshIntent> enabled_intents;
-        enabled_intents.reserve(intents_.size());
-        for(const auto &i:intents_)if(i.enabled)enabled_intents.push_back(i);
-        has_skip_intents_=std::any_of(enabled_intents.begin(),enabled_intents.end(),[](const NativeMeshIntent &i){return i.skip_only;});
+        // The copy/skin observer and BLAS prefilter need the same candidates,
+        // including meshes that must be seen once before the INI can register.
+        std::erase_if(intents_,[](const NativeMeshIntent &i){return !i.wants_discovery();});
+        has_skip_intents_=std::any_of(intents_.begin(),intents_.end(),[](const NativeMeshIntent &i){return i.skip_only;});
         if(!has_skip_intents_){aux_skin_writers_.clear();aux_probe_targets_.clear();aux_rest_hashes_.clear();}
         arm_native_copy_mask(kCopyBeforeActive|kCopyRecActive);
-        discovery_.set_intents(enabled_intents);
+        discovery_.set_intents(intents_);
         auto next_interests=std::make_shared<DiscoveryInterestsSnapshot>();
         next_interests->generation=++discovery_interests_serial_;
-        next_interests->intents=std::move(enabled_intents);
+        next_interests->intents=intents_;
         std::atomic_store(&discovery_interests_,std::shared_ptr<const DiscoveryInterestsSnapshot>(std::move(next_interests)));
         refresh_discovery_interest_locked();
         refresh_native_copy_mask_locked();

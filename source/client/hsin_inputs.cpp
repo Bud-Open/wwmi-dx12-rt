@@ -93,7 +93,7 @@ static skin::Kind classify_skin_shader(const void *data,std::size_t size){
             char line[256];
             std::snprintf(line,sizeof(line),"RT-SKIN-CLASSIFY %s kind=%u size=%llu cbv=0x%x srv=0x%x uav=0x%x other=%u",
                 result!=skin::Kind::none?"psv0_match":"unknown_psv0",unsigned(result),(unsigned long long)size,cbv,srv,uav,other);
-            reshade::log::message(reshade::log::level::info,line);
+            log_rt_diagnostic(reshade::log::level::info,line);
         }
         return result;
     }
@@ -197,7 +197,7 @@ bool InputCollector::may_select_blas(const D3D12_BUILD_RAYTRACING_ACCELERATION_S
                             i.object_guid,(unsigned long long)i.components.size(),desc.Inputs.NumDescs,valid.count,unsigned(desc.Inputs.DescsLayout),unsigned(layout),shared_big,first_ic,n0,vfmt,vstr,ifmt,
                             valid.first_bad==UINT32_MAX?-1:int(valid.first_bad),gb?unsigned(gb->Type):0u,gb?gb->Triangles.VertexCount:0u,gb?unsigned(gb->Triangles.VertexFormat):0u,
                             gb?unsigned(gb->Triangles.VertexBuffer.StrideInBytes):0u,gb?gb->Triangles.IndexCount:0u,gb?unsigned(gb->Triangles.IndexFormat):0u,unsigned(gb&&gb->Triangles.Transform3x4!=0));
-                        reshade::log::message(reshade::log::level::info,line);
+                        log_rt_diagnostic(reshade::log::level::info,line);
                     }
                 }
             }
@@ -1241,9 +1241,10 @@ bool InputCollector::identify_draw_v2(const WWMI_RtPackDrawQuery_v2 &q,WWMI_RtPa
         const PositionStamp *candidate=nullptr;
         std::uint32_t cand_guid=synth_guid;
         unsigned cand_comp=UINT32_MAX;
-        bool ambiguous=false;
+        bool ambiguous=false,profile_window=false;
         if(vertices)for(const auto& profile:native_profiles->profiles)if(profile->bytes()<=q.vertex_buffer_bytes)
             for(const auto& component:profile->components)if(component.index_first==q.first_index&&component.index_count==q.index_count){
+                profile_window=true;
                 const auto offset=q.vertex_buffer_gpu_va-vertices->base+12ull*component.first;
                 const auto bytes=12ull*component.count;
                 if(const auto *p=find_position_stamp_locked(vertices->key,offset,bytes)){
@@ -1265,7 +1266,22 @@ bool InputCollector::identify_draw_v2(const WWMI_RtPackDrawQuery_v2 &q,WWMI_RtPa
                 char msg[256];
                 std::snprintf(msg,sizeof(msg),"RT-ID-SYNTH-DIAG guid=%u comp=%u synth_reason=%u found=%u/%u cand_subs=%u have_fence=%u proved_ibs=%zu",
                     cand_guid,cand_comp,synth_reason,synth_found,synth_total,candidate->submissions,unsigned(have_fence),proved_mesh_ibs_.size());
-                reshade::log::message(reshade::log::level::info,msg);
+                log_rt_diagnostic(reshade::log::level::info,msg);
+            }
+        }else if(author_snapshot){
+            // No unique write stamp: the synthesis row above cannot fire. Use
+            // only facts already collected; no extra lookups or per-draw I/O.
+            const unsigned state=unsigned(vertices!=nullptr)|(unsigned(indices!=nullptr)<<1)|
+                (unsigned(!native_profiles->profiles.empty())<<2)|(unsigned(profile_window)<<3)|
+                (unsigned(!proved_mesh_ibs_.empty())<<4)|(unsigned(ambiguous)<<5);
+            const auto bit=std::uint64_t{1}<<state;
+            if(!(raw_miss_states_&bit)){
+                raw_miss_states_|=bit;
+                char msg[320];
+                std::snprintf(msg,sizeof(msg),"RT-ID-SYNTH-DIAG sample=no_live_blas_subview first=%u count=%u index_stride=%u vb_tracked=%u ib_tracked=%u profiles=%zu profile_window=%u stamp=%s proved_ibs=%zu synth_reason=%u",
+                    q.first_index,q.index_count,idx_stride,unsigned(vertices!=nullptr),unsigned(indices!=nullptr),
+                    native_profiles->profiles.size(),unsigned(profile_window),ambiguous?"ambiguous":"missing",proved_mesh_ibs_.size(),synth_reason);
+                log_rt_diagnostic(reshade::log::level::info,msg);
             }
         }
         return fail(WWMI_RT_IDENTIFY_RAW_SUBVIEW);
@@ -1731,12 +1747,14 @@ std::uint32_t InputCollector::identify_aux_skip_draw(const WWMI_RtPackDrawQuery_
     }
     return 1;
 }
-void InputCollector::publish_discovery(){
-    std::lock_guard lock(mutex_);discovery_.publish();
+std::vector<NativeDiscovery::Detection> InputCollector::publish_discovery(){
+    std::lock_guard lock(mutex_);
+    auto detected=discovery_.publish();
     for(auto &[bytes,profile]:discovery_.content_bindings())if(live_key(bytes->range.resource)&&std::none_of(content_.begin(),content_.end(),[&](const auto &p){return p.resource==bytes->range.resource&&p.offset==bytes->range.offset&&p.profile==profile;}))
         content_.push_back({bytes->range.resource,bytes->range.offset,bytes->recording,true,profile,true});
     refresh_discovery_interest_locked();
     refresh_native_copy_mask_locked();
+    return detected;
 }
 
 }

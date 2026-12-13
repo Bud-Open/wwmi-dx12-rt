@@ -28,8 +28,8 @@ int main()
     // 2. Path redaction for Windows USERPROFILE, Linux HOME, Wine Z:\home\<user>, and generic fallbacks.
     {
         const std::string win = RedactUserPath(
-            "failed to load C:\\Users\\LucaHDR\\AppData\\Local\\Mods\\foo.dds",
-            "C:\\Users\\LucaHDR", "");
+            "failed to load C:\\Users\\TestUser\\AppData\\Local\\Mods\\foo.dds",
+            "C:\\Users\\TestUser", "");
         assert(win == "failed to load <USER>\\AppData\\Local\\Mods\\foo.dds");
 
         const std::string wine = RedactUserPath(
@@ -57,7 +57,7 @@ int main()
         // Non-user paths stay untouched.
         const std::string game = RedactUserPath(
             "G:\\SteamLibrary\\steamapps\\common\\Wuthering Waves\\Client.exe",
-            "C:\\Users\\LucaHDR", "");
+            "C:\\Users\\TestUser", "");
         assert(game == "G:\\SteamLibrary\\steamapps\\common\\Wuthering Waves\\Client.exe");
     }
 

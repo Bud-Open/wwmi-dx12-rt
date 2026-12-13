@@ -1,11 +1,13 @@
 #define WWMI_RT_SOURCE_IMPLEMENTATION
 #include "rt_mod_source.h"
+#include "rt_mod_registration.hpp"
 #include "rt_section_identity.h"
 #include "rt_geometry_plan.h"
 #include "rt_localvf_surface.h"
 #include "rt_author_rest.hpp"
 #include "rt_author_position_origin.hpp"
 #include "mods/claim_state.h"
+#include "../config.h"
 #include "migoto/port_api.h"
 #include "src/log.h"
 #include <algorithm>
@@ -42,6 +44,8 @@ struct ComponentCopy {int32_t component=-1;uint32_t hash=0,first=0,count=0,vg_of
 struct ModCopy {
     uint64_t key=0,revision=1,geometry_revision=1;uint32_t flags=0,guid=0,vertices=0,shape_vertices=0;
     std::wstring ns,dir;std::vector<ResourceCopy> resources;std::vector<ComponentCopy> components;
+    // Provider only: valid for this load generation, read under EngineScope.
+    const float *registration_id=nullptr;
 };
 struct Pending {uint64_t generation,key;int32_t component;std::vector<WWMI_RtModDraw_v1> draws;
     uint64_t author_plan=0;WWMI_RtModGeometrySection_v1 complete_plan{};
@@ -57,7 +61,7 @@ struct PendingPlan {uint64_t generation,key,section_token,frame;int32_t componen
 std::map<uint64_t,PendingPlan> plans;
 std::vector<unsigned char> catalog,geometry_catalog,surface_catalog;
 bool dirty=true;
-std::set<uint32_t> detected;
+std::set<std::pair<uint32_t,uint32_t>> detected; // (object, native content); zero hash is the legacy v1 callback
 struct PositionCopy {WWMI_RtModPosition_v1 value;Microsoft::WRL::ComPtr<ID3D12Resource> hold;};
 struct RecordingCopy {uint64_t creation=0,recording=0;std::map<std::pair<uint64_t,int32_t>,PositionCopy> positions,geometry_positions;};
 std::map<uint64_t,RecordingCopy> recordings;
@@ -127,21 +131,36 @@ static uint32_t parsed_format(const std::wstring &fq){
     if(f==L"r8g8b8a8_unorm")return DXGI_FORMAT_R8G8B8A8_UNORM;return 0;
 }
 
+static uint32_t mod_flags(size_t index,const ModCopy &m,bool user_disabled){
+    const auto &gm=g_geomods[index];
+    return wwmi::rt_mod::catalog_flags(user_disabled,ModGeomEnabled(int(index)),gm.aux_skip_only,
+        g_wcl_draw&&m.registration_id?*m.registration_id:-1.f,gm.det_at_keys);
+}
+
 void WWMI_RtModPublish_v1(){
     // This function is called under the main's normal geometry/engine ownership.
     // Reader exports below touch only these immutable CPU copies.
     try {
         PortApi::EngineScope engine;
         const uint64_t live_generation=PortApi::LoadGeneration();
+        const bool user_disabled=g_rt_user_disabled.load(std::memory_order_acquire);
         std::lock_guard lock(source_mutex);
+        if(!g_geom_loaded||generation!=live_generation||mods.size()!=g_geomods.size())detected.clear();
         if(!g_geom_loaded){if(!mods.empty()||generation!=live_generation){mods.clear();pending.clear();plans.clear();for(auto &[_,cl]:recordings){cl.positions.clear();cl.geometry_positions.clear();}generation=live_generation;++revision;++geometry_revision;dirty=true;}return;}
         if(generation!=live_generation||mods.size()!=g_geomods.size()){
             mods.clear();pending.clear();plans.clear();for(auto &[_,cl]:recordings){cl.positions.clear();cl.geometry_positions.clear();}generation=live_generation;
-            for(size_t i=0;i<g_geomods.size();++i){const auto &gm=g_geomods[i];ModCopy m;
+            for(size_t i=0;i<g_geomods.size();++i){auto &gm=g_geomods[i];ModCopy m;
                 m.key=i+1;m.ns=gm.wcl_ns;m.dir=gm.mod.dir;m.guid=gm.mod.object_guid;m.vertices=gm.mod.mesh_vertex_count;
                 m.shape_vertices=uint32_t(PortApi::GetVarNs(m.ns.c_str(),L"shapekey_vertex_count",0.f));
-                m.flags=((!g_rt_user_disabled.load(std::memory_order_acquire)&&ModGeomEnabled(int(i)))?WWMI_RT_MOD_ENABLED:0) |
-                    (gm.aux_skip_only?WWMI_RT_MOD_SKIP_ONLY:0);
+                // LoadGeometryMods runs *after* the first Present sample. Do
+                // not publish GeoMod's default true as a real registration.
+                if(g_wcl_draw&&!m.ns.empty()){
+                    gm.geom_enabled=PortApi::GetVarNs(m.ns.c_str(),L"mod_enabled",1.f)!=0.f;
+                    gm.det_at_keys=PortApi::GetVarNs(m.ns.c_str(),L"object_detected",-1.f);
+                    m.registration_id=PortApi::VarSlotNs(m.ns.c_str(),L"mod_id");
+                }
+                m.flags=mod_flags(i,m,user_disabled);
+                gm.rt_registration_pending.store((m.flags&WWMI_RT_MOD_PENDING_REGISTRATION)!=0,std::memory_order_release);
                 for(const auto &c:gm.mod.comps)m.components.push_back({c.index,c.ib_hash,c.match_first_index,c.match_index_count,c.vg_offset,c.vg_count,false,{}});
                 for(const auto &r:gm.mod.resources){if(!relevant(r.name))continue;ResourceCopy copy;copy.name=r.name;copy.stride=r.stride;copy.format=parsed_format(r.fq);
                     PortApi::BufferResourceInfo bi{};
@@ -179,11 +198,13 @@ void WWMI_RtModPublish_v1(){
             ++revision;++geometry_revision;dirty=true;
             logger::probe("WWMI-LOAD phase=catalog-published generation=%llu rows=%zu",
                 (unsigned long long)generation,mods.size());
-        }else for(size_t i=0;i<mods.size();++i){auto &m=mods[i];const uint32_t flags=((!g_rt_user_disabled.load(std::memory_order_acquire)&&ModGeomEnabled(int(i)))?WWMI_RT_MOD_ENABLED:0) |
-            (g_geomods[i].aux_skip_only?WWMI_RT_MOD_SKIP_ONLY:0);
-            if(flags==m.flags)continue;m.flags=flags;for(auto &c:m.components){c.known=false;c.draws.clear();clear_plan(c,true);}std::erase_if(plans,[&](const auto &p){return p.second.key==m.key;});++m.revision;++revision;++m.geometry_revision;++geometry_revision;dirty=true;
+        }else for(size_t i=0;i<mods.size();++i){auto &m=mods[i];const uint32_t flags=mod_flags(i,m,user_disabled);
+            if(flags==m.flags)continue;
+            m.flags=flags;
+            g_geomods[i].rt_registration_pending.store((flags&WWMI_RT_MOD_PENDING_REGISTRATION)!=0,std::memory_order_release);
+            for(auto &c:m.components){c.known=false;c.draws.clear();clear_plan(c,true);}std::erase_if(plans,[&](const auto &p){return p.second.key==m.key;});++m.revision;++revision;++m.geometry_revision;++geometry_revision;dirty=true;
         }
-    }catch(...){std::lock_guard lock(source_mutex);mods.clear();pending.clear();plans.clear();recordings.clear();++revision;++geometry_revision;dirty=true;}
+    }catch(...){std::lock_guard lock(source_mutex);mods.clear();detected.clear();pending.clear();plans.clear();recordings.clear();++revision;++geometry_revision;dirty=true;}
 }
 
 uint64_t WWMI_RtModSectionBegin_v1(int32_t mod_index,int32_t component){
@@ -273,11 +294,30 @@ uint32_t WWMI_RtModPublishGeometryPosition_v1(uint64_t list,int32_t component,co
 extern "C" WWMI_RT_EXPORT uint32_t WWMI_RtModAcquireGeometryPosition_v1(uint64_t list,uint64_t creation,uint64_t recording,
     uint64_t gen,uint64_t key,uint64_t revision,int32_t component,WWMI_RtModPosition_v1 *out,uint32_t size){return acquire_position(list,creation,recording,gen,key,revision,component,out,size,true);}
 
-extern "C" WWMI_RT_EXPORT void WWMI_RtModMarkDetected_v1(uint32_t guid){std::lock_guard lock(source_mutex);detected.insert(guid);}
+extern "C" WWMI_RT_EXPORT void WWMI_RtModMarkDetected_v1(uint32_t guid){
+    std::lock_guard lock(source_mutex);detected.emplace(guid,0);
+}
+extern "C" WWMI_RT_EXPORT void WWMI_RtModMarkDetected_v2(uint64_t gen,uint32_t guid,uint32_t hash){
+    if(!guid||!hash)return;
+    std::lock_guard lock(source_mutex);
+    if(gen==generation)detected.emplace(guid,hash);
+}
 void WWMI_RtModDrainDetection_v1(){
-    std::set<uint32_t> found;std::vector<std::wstring> namespaces;
-    {std::lock_guard lock(source_mutex);found.swap(detected);for(const auto &m:mods)if(found.count(m.guid))namespaces.push_back(m.ns);}
-    PortApi::EngineScope engine;for(const auto &ns:namespaces)PortApi::SetVarNs(ns.c_str(),L"object_detected",1.f);
+    PortApi::EngineScope engine;
+    std::vector<std::wstring> namespaces;
+    {
+        std::lock_guard lock(source_mutex);
+        if(detected.empty())return;
+        if(generation==PortApi::LoadGeneration()&&!g_rt_user_disabled.load(std::memory_order_acquire)){
+            for(const auto &m:mods){
+                if(detected.contains({m.guid,0})||
+                   (!m.components.empty()&&detected.contains({m.guid,m.components.front().hash})))
+                    namespaces.push_back(m.ns);
+            }
+        }
+        detected.clear();
+    }
+    for(const auto &ns:namespaces)PortApi::SetVarNs(ns.c_str(),L"object_detected",1.f);
 }
 
 extern "C" WWMI_RT_EXPORT uint32_t WWMI_RtModReadSectionIdentity_v1(uint64_t token,WWMI_RtModSectionIdentity_v1 *out,uint32_t size){

@@ -15,7 +15,11 @@ enum WWMI_RtModStatus_v1 {
     WWMI_RT_MOD_OK=0, WWMI_RT_MOD_MORE=1, WWMI_RT_MOD_NOT_READY=2,
     WWMI_RT_MOD_STALE=3, WWMI_RT_MOD_BAD_INPUT=4, WWMI_RT_MOD_MISSING=5
 };
-enum WWMI_RtModFlags_v1 { WWMI_RT_MOD_ENABLED=1, WWMI_RT_MOD_SKIP_ONLY=2 };
+enum WWMI_RtModFlags_v1 {
+    WWMI_RT_MOD_ENABLED=1, WWMI_RT_MOD_SKIP_ONLY=2,
+    // Discover native geometry for first registration. Never authorizes a draw.
+    WWMI_RT_MOD_PENDING_REGISTRATION=4
+};
 enum WWMI_RtComponentFlags_v1 { WWMI_RT_COMPONENT_SELECTION_KNOWN=1 };
 enum WWMI_RtResourceFlags_v1 { WWMI_RT_RESOURCE_INITIAL_BYTES=1 };
 
@@ -82,6 +86,10 @@ uint32_t WWMI_RtModPublishPosition_v1(uint64_t list,int32_t component,const WWMI
 // Drain on the engine-owning thread BEFORE the minimal [Present] evaluation.
 typedef void (*WWMI_RtModMarkDetectedFn_v1)(uint32_t object_guid);
 WWMI_RT_EXPORT void WWMI_RtModMarkDetected_v1(uint32_t object_guid);
+// Same object number can name different native meshes. Report only the
+// proved mesh, and never apply an earlier catalog's detection after reload.
+typedef void (*WWMI_RtModMarkDetectedFn_v2)(uint64_t load_generation,uint32_t object_guid,uint32_t content_hash);
+WWMI_RT_EXPORT void WWMI_RtModMarkDetected_v2(uint64_t load_generation,uint32_t object_guid,uint32_t content_hash);
 void WWMI_RtModDrainDetection_v1(void);
 
 // Main-only producer hooks. Publish on the engine's owning thread after geometry

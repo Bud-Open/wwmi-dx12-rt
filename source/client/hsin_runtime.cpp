@@ -31,6 +31,7 @@
 #include "native_work_interest.hpp"
 #include "material_chs_intake.hpp"
 #include "rt_pack_frame.h"
+#include "rt_diagnostics.hpp"
 #include <set>
 #include "rt_native_dispatch_receipt.h"
 #include <filesystem>
@@ -54,9 +55,21 @@ wwmi::rt_material_chs::Writer material_chs_writer;
 // AddonUninit. Own an ordinary loader reference, never a permanent PIN.
 struct ProviderModule {
     HMODULE module=nullptr;
+    wwmi::rt_diag::Sink diagnostic=nullptr;
     ~ProviderModule(){if(module)FreeLibrary(module);}
 };
-std::shared_ptr<ProviderModule> provider_module;
+std::atomic<std::shared_ptr<ProviderModule>> provider_module;
+}
+
+void hsin_rt::log_rt_diagnostic(reshade::log::level level,const char *message){
+    // The classifier can run outside Runtime. Pin the same DLL as the device
+    // owner without acquiring devices_mutex under a collector lock.
+    const auto provider=provider_module.load();
+    wwmi::rt_diag::emit([level](const char *text){reshade::log::message(level,text);},
+        provider?provider->diagnostic:nullptr,message);
+}
+
+namespace {
 using Holds=std::vector<std::shared_ptr<void>>;
 using ComputeQueryFn=decltype(&WWMI_ComputeState_Query_v1);
 using EvidenceRootArgumentFn=decltype(&WWMI_ComputeState_ReadRootArgument_v1);
@@ -106,7 +119,13 @@ std::array<std::atomic<std::uint64_t>,2> native_timing_due{};
 std::uint64_t timed_list_bit(std::uint64_t list)noexcept{return 1ull<<((list>>6)&63);}
 WWMI_RtModReadCatalogFn_v1 mod_catalog=nullptr;WWMI_RtModReadResourceFn_v1 mod_resource=nullptr;
 WWMI_RtModAcquirePositionFn_v1 mod_position=nullptr;WWMI_RtModStampRecordingFn_v1 mod_stamp=nullptr;
-WWMI_RtModMarkDetectedFn_v1 mod_detected=nullptr;WWMI_RtSetPackFrameDeviceFn_v1 set_frame_device=nullptr;
+WWMI_RtModMarkDetectedFn_v1 mod_detected=nullptr;
+WWMI_RtModMarkDetectedFn_v2 mod_detected_v2=nullptr;
+WWMI_RtSetPackFrameDeviceFn_v1 set_frame_device=nullptr;
+void report_detected(std::uint64_t generation,std::uint32_t guid,std::uint32_t hash){
+    if(mod_detected_v2)mod_detected_v2(generation,guid,hash);
+    else if(mod_detected)mod_detected(guid);
+}
 // Optional diagnostic join key from the main plugin. It is nonzero only in
 // the synchronous previous-surface call of an armed, identified cloth draw.
 using ClothPreviousTraceSeqFn=uint64_t (*)();
@@ -550,7 +569,7 @@ struct Runtime {
         {char line[512];const char *reason=discovery_enabled?"enabled":!register_forward_v3?"host_v3_missing":!native_buffer_lease?"read_lease_missing":!native_discovery_available?"copy_asset_unavailable":"copy_asset_read_failed";
             std::snprintf(line,sizeof(line),"RT-NATIVE-DISCOVERY capability device=%llx enabled=%u reason=%s host_v3=%u read_lease=%u copy_loaded=%u native_profiles=%llu legacy_static_path=%u",
                 (unsigned long long)native_device_id,unsigned(discovery_enabled),reason,unsigned(register_forward_v3!=nullptr),unsigned(native_buffer_lease!=nullptr),unsigned(!native_probe_code.empty()),(unsigned long long)native_diag_profile_cursor,unsigned(!discovery_enabled));
-            reshade::log::message(reshade::log::level::info,line);}
+            log_rt_diagnostic(reshade::log::level::info,line);}
         skin_dxil=read_asset(L"SkinPositions.cso");copy_dxil=read_asset(L"CopyFinalPositions.cso");tangent_dxil=read_asset(L"SkinTangents.cso");
         // This client leaves native TLAS and hit tables in place; neither patch pipeline is consumed.
         const auto device=d->get_native();if(!set_frame_device||set_frame_device(device,1)!=1)throw std::runtime_error("RT main rejected pack-frame device lease");frame_device=device;
@@ -581,7 +600,7 @@ struct Runtime {
                 return h.second->pack==assets->pack&&h.second->pack->load_generation==next.load_generation;
             });
         });
-        for(const auto &entry:next.status)reshade::log::message(reshade::log::level::info,("RT Mod "+std::to_string(entry.key)+": "+entry.reason).c_str());
+        for(const auto &entry:next.status)log_rt_diagnostic(reshade::log::level::info,("RT Mod "+std::to_string(entry.key)+": "+entry.reason).c_str());
         catalog=std::move(next);missing_inputs.clear();history_dirty=true;
     }
     // Metadata only, under the same Runtime lock as the probe. Failure lines
@@ -599,7 +618,7 @@ struct Runtime {
         for(;native_diag_profile_cursor<state->profiles.size();++native_diag_profile_cursor){const auto &profile=state->profiles[native_diag_profile_cursor];char line[384];
             std::snprintf(line,sizeof(line),"RT-NATIVE-DISCOVERY published device=%llx object=%08x hash=%08x N=%u components=%llu native_revision=%llu",
                 (unsigned long long)native_device_id,profile->object_guid,profile->content_hash,profile->vertices,(unsigned long long)profile->components.size(),(unsigned long long)state->revision);
-            reshade::log::message(reshade::log::level::info,line);
+            log_rt_diagnostic(reshade::log::level::info,line);
         }
         const bool changed_rejections=std::any_of(native_probe_rejects.begin(),native_probe_rejects.end(),[](const auto &row){return row.count!=row.reported;});
         if(!report.missing_intents&&!published&&!changed_rejections&&(native_diag_last_missing==UINT64_MAX||!native_diag_last_missing))return;
@@ -643,7 +662,7 @@ struct Runtime {
             (unsigned long long)total.skin_seen,(unsigned long long)total.skin_facts,(unsigned long long)native_skin_state_unknown,(unsigned long long)native_skin_unpredicated_missing,(unsigned long long)total.copy_facts,(unsigned long long)total.blas_seen,(unsigned long long)total.builds,(unsigned long long)total.submitted_builds,(unsigned long long)total.retired_unproved,(unsigned long long)total.reset_builds,(unsigned long long)total.rest_requests,(unsigned long long)total.index_requests,
             (unsigned long long)native_probe_requested,(unsigned long long)native_probe_cpu,(unsigned long long)native_probe_recorded,(unsigned long long)native_probe_submitted,(unsigned long long)native_probe_completed,(unsigned long long)native_probe_rejected,
             (unsigned long long)not_submitted,(unsigned long long)no_signal,(unsigned long long)fence_wait,(unsigned long long)oldest_ms,(unsigned long long)total.published,(unsigned long long)catalog.native_revision,(unsigned long long)state->revision,used?rejects:"none",wm_diag);
-        reshade::log::message(reshade::log::level::info,line);
+        log_rt_diagnostic(reshade::log::level::info,line);
         } // Due rejection rows are independent of summary activity.
         for(unsigned i=0;i<native_probe_rejects.size();++i){auto &row=native_probe_rejects[i];if(row.count==row.reported||(!force&&row.last_log&&now-row.last_log<30000))continue;
             const auto point=row.point==NativeDiscovery::ReadPoint::rest_consumer?"rest":row.point==NativeDiscovery::ReadPoint::index_consumer?"ib":"copy";
@@ -651,7 +670,7 @@ struct Runtime {
                 (unsigned long long)native_device_id,probe_reject_name(ProbeReject(i)),row.stage,int(row.status),(unsigned long long)row.count,(unsigned long long)row.id,
                 (unsigned long long)row.range.resource.object,(unsigned long long)row.range.resource.creation,(unsigned long long)row.range.base,(unsigned long long)row.range.offset,(unsigned long long)row.range.bytes,
                 (unsigned long long)row.recording.list,(unsigned long long)row.recording.creation,(unsigned long long)row.recording.generation,point,(unsigned long long)row.write_version,(unsigned long long)row.source_bytes,row.flags,row.mode,(unsigned long long)row.sync,(unsigned long long)row.access,wwmi_rt_native_buffer_lease_rejection(row.lease_reason),row.lease_reason);
-            reshade::log::message(reshade::log::level::warning,line);row.reported=row.count;row.last_log=now;
+            log_rt_diagnostic(reshade::log::level::warning,line);row.reported=row.count;row.last_log=now;
         }
     }
     void issue_native_requests(api::command_list *list,NativeDiscovery::ReadPoint point){
@@ -729,7 +748,10 @@ struct Runtime {
             while(q.completed!=UINT64_MAX&&!q.flights.empty()&&q.flights.front().value<=q.completed){q.flights.pop_front();retired=true;}
         }
         settle_native_probes();
-        inputs.publish_discovery();
+        // Enqueue outside the collector lock. The engine still owns
+        // registration at Present; this never enables or draws a Mod.
+        for(const auto &mesh:inputs.publish_discovery())
+            report_detected(mesh.load_generation,mesh.object_guid,mesh.content_hash);
         settle_occlusion_instance_probe();
         settle_raygen_probe();
         collect_author_uploads();
@@ -1171,7 +1193,7 @@ struct Runtime {
         InputCollector::SelectedIdentityState id_state{};
         auto pose=inputs.select(c,desc,&identified,&native_identity,&id_state);
         if(native_identity){identities.record_with_state(native_identity,id_state.submissions,id_state.producer);blas_interest.proved(desc.DestAccelerationStructureData,native_identity->allocation);}
-        if(identified&&mod_detected)mod_detected(identified->object_guid);
+        if(identified)report_detected(catalog.load_generation,identified->object_guid,identified->content_hash);
         const bool complete_native_surface=pose.result==PoseResult::complete&&bool(native_identity);
         // A proved native CPU pose can predate the Mod's first evaluated
         // recipe. Keep that original linked writer, not a guessed Mod pose.
@@ -2589,7 +2611,7 @@ struct DeviceInitializer {
     explicit DeviceInitializer(api::device *d){
         std::unique_lock lock(devices_mutex);
         if(!accepting_devices||devices.contains(d)||initializing_devices.contains(d))return;
-        provider=provider_module;if(!provider)return;
+        provider=provider_module.load();if(!provider)return;
         initializing_devices.insert(d);device=d;
     }
     ~DeviceInitializer(){if(device){std::unique_lock lock(devices_mutex);initializing_devices.erase(device);devices_idle.notify_all();}}
@@ -3017,7 +3039,7 @@ extern "C" __declspec(dllexport) std::uint32_t WWMI_RtPackIdentifyDraw_v1(std::u
     auto found=runtime_native(device);
     if(!found)return 0;RuntimeCall call(*found,__func__);if(!found->active||!found->frame_device)return 0;
     if(!found->inputs.identify_draw(reinterpret_cast<api::command_list *>(list),base,first,count,*out,palette,capacity))return 0;
-    if(mod_detected)mod_detected(out->object_guid);return 1;
+    report_detected(found->catalog.load_generation,out->object_guid,out->content_hash);return 1;
 }
 static std::uint32_t identify_draw(const WWMI_RtPackDrawQuery_v2 *query,std::uint32_t query_size,
     WWMI_RtPackDrawIdentity_v2 *out,std::uint32_t out_size,void *palette,std::uint32_t capacity,
@@ -3032,7 +3054,7 @@ static std::uint32_t identify_draw(const WWMI_RtPackDrawQuery_v2 *query,std::uin
     if(!raw&&!receipt)return 0;
     if(raw)found->collect(); // actual producer-fence completion, not a remembered queue hint
     if(!found->inputs.identify_draw_v2(*query,*out,palette,capacity,nullptr,receipt))return 0;
-    if(mod_detected)mod_detected(out->native.object_guid);return 1;
+    report_detected(found->catalog.load_generation,out->native.object_guid,out->native.content_hash);return 1;
 }
 extern "C" __declspec(dllexport) std::uint32_t WWMI_RtPackIdentifyDraw_v2(const WWMI_RtPackDrawQuery_v2 *query,std::uint32_t query_size,
     WWMI_RtPackDrawIdentity_v2 *out,std::uint32_t out_size,void *palette,std::uint32_t capacity){
@@ -3164,7 +3186,13 @@ extern "C" __declspec(dllexport) std::uint32_t WWMI_RtPackReadAuthorSnapshot_v1(
     auto r=runtime_native(query->device);if(!r){if(receipt)receipt->reason=WWMI_RT_IDENTIFY_DEVICE;return 0;}
     RuntimeCall call(*r,__func__);
     if(!r->active||!r->frame_device||!r->author_path){if(receipt)receipt->reason=WWMI_RT_IDENTIFY_INACTIVE;return 0;}
-    try{return r->capture_author_draw(*query,*out,receipt);}catch(const std::exception &){return 0;}
+    try{
+        if(!r->capture_author_draw(*query,*out,receipt))return 0;
+        // A proved draw can be the first evidence of a mesh when its BLAS
+        // is shared or omits a component. Never wake an INI on a bare hint.
+        report_detected(r->catalog.load_generation,out->binding.native.object_guid,out->binding.native.content_hash);
+        return 1;
+    }catch(const std::exception &){return 0;}
 }
 extern "C" __declspec(dllexport) std::uint32_t WWMI_RtPackAcquireAuthorPalette_v1(const WWMI_RtPackDrawQuery_v2 *query,std::uint32_t query_size,
     std::uint64_t snapshot,std::uint32_t component,WWMI_RtNativePalette_v1 *out,std::uint32_t out_size){
@@ -3286,7 +3314,7 @@ extern "C" __declspec(dllexport) const char *NAME="WWMI data-driven RT Mod consu
 extern "C" __declspec(dllexport) const char *DESCRIPTION="Consumes parsed-engine Mod packs, recording-bound pose/final positions, AS and hit tables.";
 static void clear_provider_exports(){
     cpu_window=nullptr;draw_window=nullptr;descriptor_lease=nullptr;descriptor_source=nullptr;mod_geometry_section=nullptr;mod_section_identity=nullptr;
-    mod_catalog=nullptr;mod_resource=nullptr;mod_position=nullptr;mod_stamp=nullptr;mod_detected=nullptr;set_frame_device=nullptr;
+    mod_catalog=nullptr;mod_resource=nullptr;mod_position=nullptr;mod_stamp=nullptr;mod_detected=nullptr;mod_detected_v2=nullptr;set_frame_device=nullptr;
     cloth_previous_trace_seq=nullptr;
     author_consumer=nullptr;native_discovery_available=false;
     mod_author_section=nullptr;mod_author_revision=nullptr;shape_position=nullptr;mod_acquire_deformed=nullptr;
@@ -3298,6 +3326,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module,HMODULE reshade_m
     // invoking any provider export. Every failure below releases this owner.
     if(!GetModuleHandleExW(0,L"wwmi_dx12.addon64",&provider->module))return false;
     auto main=provider->module;
+    provider->diagnostic=reinterpret_cast<wwmi::rt_diag::Sink>(GetProcAddress(main,"WWMI_RtLogDiagnostic_v1"));
     author_consumer=reinterpret_cast<AuthorConsumerFn>(GetProcAddress(main,"WWMI_RtAuthorPlanConsumer_v1"));
     cloth_previous_trace_seq=reinterpret_cast<ClothPreviousTraceSeqFn>(GetProcAddress(main,"WWMI_RtClothPreviousTraceSeq_v1"));
     compute_run=reinterpret_cast<ComputeRunFn>(GetProcAddress(host,"WWMI_ComputeState_Run_v1"));compute_query=reinterpret_cast<ComputeQueryFn>(GetProcAddress(host,"WWMI_ComputeState_Query_v1"));
@@ -3315,7 +3344,9 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module,HMODULE reshade_m
     descriptor_lease=reinterpret_cast<WWMI_RtSetDescriptorObservationFn_v1>(GetProcAddress(main,"WWMI_RtSetDescriptorObservation_v1"));descriptor_source=reinterpret_cast<WWMI_RtReadDescriptorSourceFn_v1>(GetProcAddress(main,"WWMI_RtReadDescriptorSource_v1"));
     mod_catalog=reinterpret_cast<WWMI_RtModReadCatalogFn_v1>(GetProcAddress(main,"WWMI_RtModReadCatalog_v1"));mod_resource=reinterpret_cast<WWMI_RtModReadResourceFn_v1>(GetProcAddress(main,"WWMI_RtModReadResource_v1"));
     mod_position=reinterpret_cast<WWMI_RtModAcquirePositionFn_v1>(GetProcAddress(main,"WWMI_RtModAcquireGeometryPosition_v1"));mod_stamp=reinterpret_cast<WWMI_RtModStampRecordingFn_v1>(GetProcAddress(main,"WWMI_RtModStampRecording_v1"));
-    mod_detected=reinterpret_cast<WWMI_RtModMarkDetectedFn_v1>(GetProcAddress(main,"WWMI_RtModMarkDetected_v1"));set_frame_device=reinterpret_cast<WWMI_RtSetPackFrameDeviceFn_v1>(GetProcAddress(main,"WWMI_RtSetPackFrameDevice_v1"));
+    mod_detected=reinterpret_cast<WWMI_RtModMarkDetectedFn_v1>(GetProcAddress(main,"WWMI_RtModMarkDetected_v1"));
+    mod_detected_v2=reinterpret_cast<WWMI_RtModMarkDetectedFn_v2>(GetProcAddress(main,"WWMI_RtModMarkDetected_v2"));
+    set_frame_device=reinterpret_cast<WWMI_RtSetPackFrameDeviceFn_v1>(GetProcAddress(main,"WWMI_RtSetPackFrameDevice_v1"));
     // The planned catalog keeps the old wire format/resources, not a second Mod system.
     mod_catalog=reinterpret_cast<WWMI_RtModReadCatalogFn_v1>(GetProcAddress(main,"WWMI_RtModReadSurfaceCatalog_v1"));
     mod_geometry_section=reinterpret_cast<WWMI_RtModReadGeometrySectionFn_v1>(GetProcAddress(main,"WWMI_RtModReadGeometrySection_v1"));
@@ -3341,7 +3372,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module,HMODULE reshade_m
         register_forward_v2&&(draw_window||(read_as_slot&&capture_occlusion_compute))?
             register_forward_v2(&with_dispatch):register_forward(&callbacks);
     if(registered!=0){reshade::unregister_addon(module);clear_provider_exports();return false;}
-    {std::unique_lock lock(devices_mutex);provider_module=std::move(provider);accepting_devices=true;}
+    {std::unique_lock lock(devices_mutex);provider_module.store(std::move(provider));accepting_devices=true;}
     descriptor_lease(1);compute_enable(1);
     material_chs_writer.start();
 #define REGISTER(e,f) reshade::register_event<reshade::addon_event::e>(f);
@@ -3367,7 +3398,7 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module,HMODULE){
     descriptor_lease(0);
     reshade::unregister_addon(module);
     std::shared_ptr<ProviderModule> provider;
-    {std::unique_lock lock(devices_mutex);provider=std::move(provider_module);}
+    {std::unique_lock lock(devices_mutex);provider=provider_module.exchange(nullptr);}
     // Entered device/export calls and a genuine unfinished-GPU Runtime retain
     // their own owner until their final provider-using destructor completes.
     provider.reset();
