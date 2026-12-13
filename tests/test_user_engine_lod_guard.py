@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
@@ -239,6 +240,18 @@ class LinuxDeployRecoverLodGuardTests(unittest.TestCase):
     def test_deploy_and_recover_created_and_appended_user_engine_ini(self) -> None:
         deploy_mod = _load_runtime_module("wwmi_deploy_lod_test", "wwmi-stage5-native-host-deploy.py")
         recover_mod = _load_runtime_module("wwmi_recover_lod_test", "wwmi-stage5-native-host-recover.py")
+
+        # These Linux scripts inspect /proc, which doesn't exist on Windows.
+        # Keep the file, ledger and recovery code real on both hosts.
+        if sys.platform == "win32":
+            idle = {
+                "cmdline_readable": 1, "cmdline_unreadable": 0, "visible_pid_count": 1,
+                "namespace_scoped": False, "detection_complete": True, "detected": [],
+            }
+            for module in (deploy_mod, recover_mod):
+                scan = patch.object(module, "process_scan", return_value=idle)
+                scan.start()
+                self.addCleanup(scan.stop)
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

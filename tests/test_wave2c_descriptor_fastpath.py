@@ -1,3 +1,4 @@
+import os
 import pathlib
 import subprocess
 import tempfile
@@ -12,8 +13,12 @@ class Wave2CDescriptorFastPathTests(unittest.TestCase):
     def test_cpp_concurrency_and_mask_invariants(self) -> None:
         with tempfile.TemporaryDirectory(prefix="wwmi_w2c_test_") as td:
             exe = pathlib.Path(td) / "test_wave2c_descriptor_fastpath"
+            # Use MinGW's matching STL on Windows; keep Clang coverage on Linux.
+            if os.name == "nt":
+                exe = exe.with_suffix(".exe")
+            compiler = "g++" if os.name == "nt" else "clang++"
             comp = subprocess.run(
-                ["clang++", "-std=c++20", "-O2", "-pthread", str(TEST_CPP), "-o", str(exe)],
+                [compiler, "-std=c++20", "-O2", "-pthread", str(TEST_CPP), "-o", str(exe)],
                 capture_output=True,
                 text=True,
                 check=False,

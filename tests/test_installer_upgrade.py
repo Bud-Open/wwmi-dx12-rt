@@ -1,7 +1,9 @@
 import configparser
+import contextlib
 import importlib.util
 import io
 import json
+import multiprocessing
 import os
 import sys
 import tempfile
@@ -13,6 +15,35 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tools"))
 
 import installer_core as core  # noqa: E402
+
+# Mounted paths and synthetic ledgers must use the filesystem of this runner.
+HOST_KIND = "windows" if sys.platform == "win32" else "linux-proton"
+
+
+def _hold_lock(lock, path, ready, release):
+    with lock(path):
+        ready.set()
+        if not release.wait(20):
+            raise TimeoutError("lock owner did not receive a release signal")
+
+
+@contextlib.contextmanager
+def locked_by_peer(lock, path):
+    # Win32 named mutexes are recursive for their owning thread. Use a fresh
+    # process on both platforms, with no inherited lock descriptors.
+    ctx = multiprocessing.get_context("spawn")
+    ready, release = ctx.Event(), ctx.Event()
+    peer = ctx.Process(target=_hold_lock, args=(lock, path, ready, release))
+    peer.start()
+    try:
+        if not ready.wait(10):
+            raise TimeoutError(f"peer failed to acquire {path} (exit={peer.exitcode})")
+        yield
+    finally:
+        release.set()
+        peer.join(10)
+        if peer.exitcode != 0:
+            raise RuntimeError(f"lock owner did not exit cleanly: {peer.exitcode}")
 
 
 def load_script(name: str, relative: str):
@@ -111,20 +142,26 @@ class TestInstallerUpgrade(unittest.TestCase):
     def test_canonical_win64_lock_contention_across_base_roots(self) -> None:
         core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a, staging_root=self.staging, check_processes=False)
         # Holding canonical Win64 lock blocks a concurrent upgrade from a completely different base_root B.
-        with core._win64_lock(self.win64):
+        with locked_by_peer(core._win64_lock, self.win64):
             with self.assertRaisesRegex(RuntimeError, "无法锁定目标 Win64"):
                 core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b, staging_root=self.staging, check_processes=False)
+        with core._win64_lock(self.win64):
+            self.assertEqual((self.win64 / "dxgi.dll").read_bytes(), b"HOST_V104")
 
     def test_verified_side_by_side_upgrade_and_rollback(self) -> None:
         res_a = core.install_mount(
             self.src_a, self.win64, self.wwmi, self.base_a,
-            platform_kind="linux-proton", staging_root=self.staging, check_processes=False,
+            staging_root=self.staging, check_processes=False,
         )
         self.assertEqual(res_a["state"], "installed")
         self.assertEqual((self.win64 / "dxgi.dll").read_bytes(), b"HOST_V104")
 
+        stub = (self.win64 / "ReShade.ini").read_text(encoding="utf-8")
+        engine_root = core.parse_win64_stub_base_path(stub, strict=True)
+        self.assertEqual(core.resolve_engine_path_to_host(engine_root, HOST_KIND), self.base_a)
+
         # B detects verified upgrade_ready from A (v1.0.4 -> v1.0.5)
-        action = core.describe_install_action(self.win64, self.base_b, source_root=self.src_b, platform_kind="linux-proton")
+        action = core.describe_install_action(self.win64, self.base_b, source_root=self.src_b)
         self.assertEqual(action["action"], "upgrade")
         self.assertEqual(action["mount_state"], "upgrade_ready")
         self.assertEqual(action["source_version"], "v1.0.4")
@@ -134,7 +171,7 @@ class TestInstallerUpgrade(unittest.TestCase):
         # Side-by-side upgrade A -> B
         res_b = core.install_mount(
             self.src_b, self.win64, self.base_b / "WWMI", self.base_b,
-            platform_kind="linux-proton", staging_root=self.staging, check_processes=False, init_missing_wwmi=True,
+            staging_root=self.staging, check_processes=False, init_missing_wwmi=True,
         )
         self.assertEqual(res_b["state"], "installed")
         self.assertEqual(res_b["install_mode"], "upgrade")
@@ -146,9 +183,9 @@ class TestInstallerUpgrade(unittest.TestCase):
         self.assertTrue(res_b["retained_wwmi_dir"])
         self.assertFalse((self.base_b / "WWMI").exists())
         self.assertEqual((self.win64 / "dxgi.dll").read_bytes(), b"HOST_V105")
-        self.assertIn(core.format_engine_path(self.base_b, "linux-proton"), (self.win64 / "ReShade.ini").read_text(encoding="utf-8"))
-        # Linux base_root change emits LD_PRELOAD reminder
-        self.assertTrue(any("LD_PRELOAD" in w for w in res_b["migration_warnings"]))
+        self.assertIn(core.format_engine_path(self.base_b, HOST_KIND), (self.win64 / "ReShade.ini").read_text(encoding="utf-8"))
+        # Only Linux needs an LD_PRELOAD reminder when the base root moves.
+        self.assertEqual(any("LD_PRELOAD" in w for w in res_b["migration_warnings"]), HOST_KIND == "linux-proton")
 
         # A is preserved (NEVER deleted!) and its ledger records migrated_to: B
         self.assertTrue(self.base_a.is_dir())
@@ -156,13 +193,14 @@ class TestInstallerUpgrade(unittest.TestCase):
         led_a = json.loads((self.base_a / "runtime/install-ledger.json").read_text(encoding="utf-8"))
         self.assertEqual(led_a["state"], "uninstalled")
         self.assertEqual(led_a["migrated_to"], str(self.base_b))
+        self.assertEqual(led_a["platform_kind"], HOST_KIND)
 
         # Rollback B -> A via the exact same verified takeover path
-        rb_action = core.describe_install_action(self.win64, self.base_a, source_root=self.src_a, platform_kind="linux-proton")
+        rb_action = core.describe_install_action(self.win64, self.base_a, source_root=self.src_a)
         self.assertEqual(rb_action["action"], "rollback")
         res_rb = core.install_mount(
             self.src_a, self.win64, self.wwmi, self.base_a,
-            platform_kind="linux-proton", staging_root=self.staging, check_processes=False,
+            staging_root=self.staging, check_processes=False,
         )
         self.assertEqual(res_rb["state"], "installed")
         self.assertEqual(res_rb["install_mode"], "rollback")
@@ -175,29 +213,30 @@ class TestInstallerUpgrade(unittest.TestCase):
     def test_rejects_foreign_tampered_installing_and_missing_win64_states(self) -> None:
         # 1. Foreign dxgi.dll + ReShade.ini without ledger
         (self.win64 / "dxgi.dll").write_bytes(b"FOREIGN")
-        (self.win64 / "ReShade.ini").write_text("[INSTALL]\nBasePath=Z:\\nonexistent\\dir\n", encoding="utf-8")
+        missing = core.format_engine_path(self.case / "MissingRoot", HOST_KIND)
+        (self.win64 / "ReShade.ini").write_text(core.build_win64_stub_reshade_ini(missing), encoding="utf-8")
         with self.assertRaisesRegex(RuntimeError, "不存在"):
-            core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b, platform_kind="linux-proton",
+            core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b,
                                staging_root=self.staging, check_processes=False)
         self.assertFalse(self.base_b.exists())
         core.stage_files_for_removal([self.win64 / "dxgi.dll", self.win64 / "ReShade.ini"], self.staging, "clean")
 
         # Install clean A
-        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a, platform_kind="linux-proton",
+        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a,
                            staging_root=self.staging, check_processes=False)
 
         # 2. Tampered dxgi.dll -> rejected
         orig_dxgi = (self.win64 / "dxgi.dll").read_bytes()
         (self.win64 / "dxgi.dll").write_bytes(b"TAMPERED")
         with self.assertRaisesRegex(RuntimeError, "哈希"):
-            core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b, platform_kind="linux-proton",
+            core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b,
                                staging_root=self.staging, check_processes=False)
         (self.win64 / "dxgi.dll").write_bytes(orig_dxgi)
 
         # 3. Missing dxgi.dll -> rejected (instructs repair/uninstall in old folder)
         batch = core.stage_files_for_removal([self.win64 / "dxgi.dll"], self.staging, "drop-dxgi")
         with self.assertRaisesRegex(RuntimeError, "不完整"):
-            core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b, platform_kind="linux-proton",
+            core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b,
                                staging_root=self.staging, check_processes=False)
         (self.win64 / "dxgi.dll").write_bytes((batch / "000_dxgi.dll").read_bytes())
 
@@ -209,12 +248,12 @@ class TestInstallerUpgrade(unittest.TestCase):
         led_a["pending_id"] = "a" * 32
         led_a_path.write_text(json.dumps(led_a), encoding="utf-8")
         with self.assertRaisesRegex(RuntimeError, "installing"):
-            core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b, platform_kind="linux-proton",
+            core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b,
                                staging_root=self.staging, check_processes=False)
         led_a_path.write_text(orig_led_a, encoding="utf-8")
 
     def test_mixed_state_auto_rollback_and_crash_recovery(self) -> None:
-        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a, platform_kind="linux-proton",
+        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a,
                            staging_root=self.staging, check_processes=False)
         orig_dxgi = (self.win64 / "dxgi.dll").read_bytes()
         orig_ini = (self.win64 / "ReShade.ini").read_bytes()
@@ -232,14 +271,14 @@ class TestInstallerUpgrade(unittest.TestCase):
 
         with patch.object(core, "_write_new_file", side_effect=fail_second_swap):
             with self.assertRaisesRegex(OSError, "injected second-file swap failure"):
-                core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b, platform_kind="linux-proton",
+                core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b,
                                    staging_root=self.staging, check_processes=False)
 
         # Win64 must be 100% restored to A's exact bytes and no leftover .tmp in Win64!
         self.assertEqual((self.win64 / "dxgi.dll").read_bytes(), orig_dxgi)
         self.assertEqual((self.win64 / "ReShade.ini").read_bytes(), orig_ini)
         self.assertCountEqual(os.listdir(self.win64), [core.TARGET_SHIPPING_EXE, *core.BOOTSTRAP_FILES])
-        self.assertEqual(core.inspect_mount_state(self.win64, self.base_a, platform_kind="linux-proton")[0], "installed")
+        self.assertEqual(core.inspect_mount_state(self.win64, self.base_a)[0], "installed")
 
         # Part B: simulate hard kill (SIGKILL) leaving mixed state (dxgi.dll=B, ReShade.ini=A) + installing ledger in B
         rec_dir = self.base_b / "runtime/recovery" / ("f" * 32)
@@ -248,12 +287,12 @@ class TestInstallerUpgrade(unittest.TestCase):
         bkp_ini = rec_dir / "ReShade.ini"
         bkp_dxgi.write_bytes(orig_dxgi)
         bkp_ini.write_bytes(orig_ini)
-        new_ini = core.build_win64_stub_reshade_ini(core.format_engine_path(self.base_b, "linux-proton")).encode("utf-8")
+        new_ini = core.build_win64_stub_reshade_ini(core.format_engine_path(self.base_b, HOST_KIND)).encode("utf-8")
         (self.win64 / "dxgi.dll").write_bytes(b"HOST_V105")  # new B
         # ReShade.ini still old A!
         mixed_ledger = {
             "schema_version": 1, "state": "installing", "pending_id": "f" * 32,
-            "platform_kind": "linux-proton", "base_root": str(self.base_b),
+            "platform_kind": HOST_KIND, "base_root": str(self.base_b),
             "win64_dir": str(self.win64), "wwmi_dir": str(self.wwmi),
             "previous_owner": str(self.base_a), "recovery_dir": str(rec_dir),
             "win64_files": [
@@ -267,10 +306,10 @@ class TestInstallerUpgrade(unittest.TestCase):
             "extra_managed_files": [],
         }
         (self.base_b / "runtime/install-ledger.json").write_text(json.dumps(mixed_ledger), encoding="utf-8")
-        self.assertEqual(core.inspect_mount_state(self.win64, self.base_b, platform_kind="linux-proton")[0], "installing")
+        self.assertEqual(core.inspect_mount_state(self.win64, self.base_b)[0], "installing")
 
         # Retrying B recovers from mixed state cleanly and completes migration from A -> B!
-        recovered = core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b, platform_kind="linux-proton",
+        recovered = core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b,
                                        staging_root=self.staging, check_processes=False)
         self.assertEqual(recovered["state"], "installed")
         self.assertEqual(recovered["upgraded_from"], str(self.base_a))
@@ -281,7 +320,7 @@ class TestInstallerUpgrade(unittest.TestCase):
 
         # Part C: aborting an interrupted mixed-state upgrade via uninstall restores A cleanly!
         # Re-establish A -> mixed B
-        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a, platform_kind="linux-proton",
+        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a,
                            staging_root=self.staging, check_processes=False)
         (self.win64 / "dxgi.dll").write_bytes(b"HOST_V105")
         (self.base_b / "runtime/install-ledger.json").write_text(json.dumps(mixed_ledger), encoding="utf-8")
@@ -291,11 +330,11 @@ class TestInstallerUpgrade(unittest.TestCase):
         self.assertEqual((self.win64 / "ReShade.ini").read_bytes(), orig_ini)
 
     def test_user_data_migration_ini_utf16le_reshade_cache_and_addons(self) -> None:
-        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a, platform_kind="linux-proton",
+        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a,
                            staging_root=self.staging, check_processes=False)
 
         # Customize A's ReShade.ini with LoadGameDirAddons, absolute old path, and relative preset path
-        old_eng = core.format_engine_path(self.base_a, "linux-proton")
+        old_eng = core.format_engine_path(self.base_a, HOST_KIND)
         (self.base_a / "ReShade.ini").write_text(
             "[INSTALL]\nLogging=1\n\n"
             "[ADDON]\nAddonPath=reshade-addons\nLoadGameDirAddons=1\n"
@@ -325,7 +364,7 @@ class TestInstallerUpgrade(unittest.TestCase):
         (self.base_b / "reshade-addons").mkdir(parents=True, exist_ok=True)
         (self.base_b / "reshade-addons/conflict.addon64").write_bytes(b"CONFLICT_B")
 
-        res_b = core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b, platform_kind="linux-proton",
+        res_b = core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b,
                                    staging_root=self.staging, check_processes=False)
 
         # ReShade.ini preserved without blind replacement, and both stale-abs & relative warnings emitted
@@ -347,7 +386,7 @@ class TestInstallerUpgrade(unittest.TestCase):
         self.assertEqual(cp["wwmi-dx12"]["debug"], "1")
         self.assertEqual(cp["wwmi-dx12"]["skin_mode"], "exact")
         self.assertEqual(cp["wwmi-dx12"]["custom_flag"], "42")
-        self.assertEqual(cp["wwmi-dx12"]["runtime_dir"], core.format_engine_path(self.base_b / "runtime", "linux-proton"))
+        self.assertEqual(cp["wwmi-dx12"]["runtime_dir"], core.format_engine_path(self.base_b / "runtime", HOST_KIND))
 
         # Cache copied when absent/newer, skipped when B already newer
         self.assertEqual((self.base_b / "runtime/cache/mod_tex_adapt.cache").read_bytes(), b"ADAPT_CACHE_A")
@@ -406,7 +445,9 @@ class TestInstallerUpgrade(unittest.TestCase):
         )
         (fake_proc / "1004").mkdir(parents=True)
         (fake_proc / "1004/cmdline").write_bytes(b"/bin/bash\x00-c\x00echo Client-Win64-Shipping.exe.bak\x00")
-        hits = sorted(core.running_watched_processes(proc_root=fake_proc))
+        # The fixture models Linux even when the test is hosted by Windows.
+        with patch.object(core, "sys", platform="linux"):
+            hits = sorted(core.running_watched_processes(proc_root=fake_proc))
         self.assertEqual(hits, [
             "1001:Client-Win64-Shipping.exe",
             "1002:Wuthering Waves.exe",
@@ -486,7 +527,7 @@ class TestInstallerUpgrade(unittest.TestCase):
         self.assertTrue(cli_out["update_available"])
 
     def test_crash_retry_reuses_original_backup_and_never_poisons_recovery(self) -> None:
-        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a, platform_kind="linux-proton",
+        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a,
                            staging_root=self.staging, check_processes=False)
         a_dxgi = (self.win64 / "dxgi.dll").read_bytes()
         a_ini = (self.win64 / "ReShade.ini").read_bytes()
@@ -498,11 +539,11 @@ class TestInstallerUpgrade(unittest.TestCase):
         (rec_dir / "dxgi.dll").write_bytes(a_dxgi)
         (rec_dir / "ReShade.ini").write_bytes(a_ini)
         b_dxgi = (self.src_b / "host/ReShade64-game-forward.dll").read_bytes()
-        b_ini = core.build_win64_stub_reshade_ini(core.format_engine_path(self.base_b, "linux-proton")).encode("utf-8")
+        b_ini = core.build_win64_stub_reshade_ini(core.format_engine_path(self.base_b, HOST_KIND)).encode("utf-8")
         (self.win64 / "dxgi.dll").write_bytes(b_dxgi)  # mixed: B dxgi + A ReShade.ini
         led_b = {
             "schema_version": 1, "state": "installing", "pending_id": "a" * 32,
-            "platform_kind": "linux-proton", "base_root": str(self.base_b),
+            "platform_kind": HOST_KIND, "base_root": str(self.base_b),
             "win64_dir": str(self.win64), "wwmi_dir": str(self.wwmi),
             "previous_owner": str(self.base_a), "recovery_dir": str(rec_dir),
             "win64_files": [
@@ -526,7 +567,7 @@ class TestInstallerUpgrade(unittest.TestCase):
 
         with patch.object(core, "_write_new_file", side_effect=fail_second):
             with self.assertRaisesRegex(OSError, "retry second file failure"):
-                core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b, platform_kind="linux-proton",
+                core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b,
                                    staging_root=self.staging, check_processes=False)
 
         self.assertEqual((self.win64 / "dxgi.dll").read_bytes(), a_dxgi)
@@ -535,7 +576,7 @@ class TestInstallerUpgrade(unittest.TestCase):
         self.assertEqual(st_a, "installed")
 
     def test_v103_legacy_upgrade_rollback_from_new_setup_and_inplace_refresh(self) -> None:
-        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a, platform_kind="linux-proton",
+        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a,
                            staging_root=self.staging, check_processes=False)
         led_a_path = self.base_a / "runtime/install-ledger.json"
         led_a = json.loads(led_a_path.read_text(encoding="utf-8"))
@@ -545,7 +586,7 @@ class TestInstallerUpgrade(unittest.TestCase):
         a_dxgi = (self.win64 / "dxgi.dll").read_bytes()
         a_ini = (self.win64 / "ReShade.ini").read_bytes()
 
-        res_b = core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b, platform_kind="linux-proton",
+        res_b = core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b,
                                    staging_root=self.staging, check_processes=False)
         self.assertEqual(res_b["install_mode"], "upgrade")
         self.assertEqual(res_b["upgraded_from"], str(self.base_a))
@@ -563,12 +604,12 @@ class TestInstallerUpgrade(unittest.TestCase):
         ini_a.write_bytes(
             (
                 "[wwmi-dx12]\r\n"
-                f"wwmi_dir = {core.format_engine_path(self.wwmi, 'linux-proton')}\r\n"
-                f"runtime_dir = {core.format_engine_path(self.base_a / 'runtime', 'linux-proton')}\r\n"
+                f"wwmi_dir = {core.format_engine_path(self.wwmi, HOST_KIND)}\r\n"
+                f"runtime_dir = {core.format_engine_path(self.base_a / 'runtime', HOST_KIND)}\r\n"
                 "hide_uid = 1\r\n"
             ).encode("utf-16")
         )
-        res_ref = core.install_mount(self.src_b, self.win64, self.wwmi, self.base_a, platform_kind="linux-proton",
+        res_ref = core.install_mount(self.src_b, self.win64, self.wwmi, self.base_a,
                                      staging_root=self.staging, check_processes=False)
         self.assertEqual(res_ref["install_mode"], "refresh")
         self.assertEqual(res_ref["installed_version"], "v1.0.5")
@@ -583,10 +624,12 @@ class TestInstallerUpgrade(unittest.TestCase):
             p2 = core._win64_lock_path(self.win64)
         self.assertEqual(p1, p2)
 
-        with core._base_root_locks(self.base_a):
+        with locked_by_peer(core._base_root_locks, self.base_a):
             with self.assertRaisesRegex(RuntimeError, "锁定|locked"):
                 with core._base_root_locks(self.base_a):
                     pass
+        with core._base_root_locks(self.base_a):
+            pass  # the same resource is available again after the peer exits
 
     def test_strict_stub_paired_host_unc_and_recovery_binding_rejections(self) -> None:
         self.assertIsNone(core.resolve_engine_path_to_host(r"\\evil-server\share\WWMI", "windows"))
@@ -597,7 +640,7 @@ class TestInstallerUpgrade(unittest.TestCase):
         self.assertIsNone(core.parse_win64_stub_base_path(full_third_party, strict=True))
         self.assertEqual(core.parse_win64_stub_base_path("[INSTALL]\nBasePath=Z:\\tmp\\ok\n", strict=True), "Z:\\tmp\\ok")
 
-        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a, platform_kind="linux-proton",
+        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a,
                            staging_root=self.staging, check_processes=False)
         (self.win64 / "dxgi.dll").write_bytes(b"THIRD_PARTY_DXGI")
         led_a_path = self.base_a / "runtime/install-ledger.json"
@@ -606,7 +649,7 @@ class TestInstallerUpgrade(unittest.TestCase):
             if rec["relative"] == "dxgi.dll":
                 rec["sha256"] = core.sha256_file(self.win64 / "dxgi.dll")
         led_a_path.write_text(json.dumps(led_a), encoding="utf-8")
-        owner, reason = core.detect_verified_win64_owner(self.win64, self.base_b, "linux-proton")
+        owner, reason = core.detect_verified_win64_owner(self.win64, self.base_b, HOST_KIND)
         self.assertIsNone(owner)
         self.assertIsNotNone(reason)
 
@@ -615,7 +658,7 @@ class TestInstallerUpgrade(unittest.TestCase):
         (fake_b / "runtime").mkdir()
         forged = {
             "schema_version": 1, "state": "installing", "pending_id": "b" * 32,
-            "platform_kind": "linux-proton", "base_root": str(fake_b),
+            "platform_kind": HOST_KIND, "base_root": str(fake_b),
             "win64_dir": str(self.win64), "wwmi_dir": str(self.wwmi),
             "previous_owner": str(self.base_a),
             "win64_files": [
@@ -629,7 +672,7 @@ class TestInstallerUpgrade(unittest.TestCase):
             core._owned_bootstrap(self.win64, forged, base_root=fake_b)
 
     def test_active_wwmi_ini_takes_precedence_over_stale_ledger_wwmi_dir(self) -> None:
-        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a, platform_kind="linux-proton",
+        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a,
                            staging_root=self.staging, check_processes=False)
         wwmi_new = core.init_wwmi_skeleton(self.case / "WWMI_NEW")
         (wwmi_new / "Mods/Skin").mkdir(parents=True, exist_ok=True)
@@ -637,25 +680,25 @@ class TestInstallerUpgrade(unittest.TestCase):
         (self.base_a / "wwmi_dx12.ini").write_bytes(
             (
                 "[wwmi-dx12]\r\n"
-                f"wwmi_dir = {core.format_engine_path(wwmi_new, 'linux-proton')}\r\n"
-                f"runtime_dir = {core.format_engine_path(self.base_a / 'runtime', 'linux-proton')}\r\n"
+                f"wwmi_dir = {core.format_engine_path(wwmi_new, HOST_KIND)}\r\n"
+                f"runtime_dir = {core.format_engine_path(self.base_a / 'runtime', HOST_KIND)}\r\n"
             ).encode("utf-16")
         )
         res_b = core.install_mount(
-            self.src_b, self.win64, self.base_b / "WWMI", self.base_b, platform_kind="linux-proton",
+            self.src_b, self.win64, self.base_b / "WWMI", self.base_b,
             staging_root=self.staging, check_processes=False, init_missing_wwmi=True,
         )
         self.assertEqual(Path(res_b["wwmi_dir"]).resolve(), wwmi_new.resolve())
         vals = core.parse_wwmi_ini_values(core.decode_ini_bytes((self.base_b / "wwmi_dx12.ini").read_bytes()))
-        self.assertEqual(vals.get("wwmi_dir"), core.format_engine_path(wwmi_new, "linux-proton"))
+        self.assertEqual(vals.get("wwmi_dir"), core.format_engine_path(wwmi_new, HOST_KIND))
 
     def test_same_root_refresh_preserves_upgraded_from_for_default_rollback(self) -> None:
-        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a, platform_kind="linux-proton",
+        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a,
                            staging_root=self.staging, check_processes=False)
-        core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b, platform_kind="linux-proton",
+        core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b,
                            staging_root=self.staging, check_processes=False)
         # Re-running Install on B (same-root refresh) MUST preserve upgraded_from -> A.
-        res_ref = core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b, platform_kind="linux-proton",
+        res_ref = core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b,
                                      staging_root=self.staging, check_processes=False)
         self.assertEqual(res_ref["install_mode"], "refresh")
         self.assertEqual(res_ref.get("upgraded_from"), str(self.base_a))
@@ -665,11 +708,11 @@ class TestInstallerUpgrade(unittest.TestCase):
         self.assertEqual(rb["to_root"], str(self.base_a))
 
     def test_rollback_crash_recovery_resumes_mid_swap_and_post_ledger_a(self) -> None:
-        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a, platform_kind="linux-proton",
+        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a,
                            staging_root=self.staging, check_processes=False)
         a_dxgi = (self.win64 / "dxgi.dll").read_bytes()
         a_ini = (self.win64 / "ReShade.ini").read_bytes()
-        core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b, platform_kind="linux-proton",
+        core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b,
                            staging_root=self.staging, check_processes=False)
         b_dxgi = (self.win64 / "dxgi.dll").read_bytes()
         b_ini = (self.win64 / "ReShade.ini").read_bytes()
@@ -711,7 +754,7 @@ class TestInstallerUpgrade(unittest.TestCase):
         self.assertNotEqual(a_ini, b_ini)
 
     def test_installing_retry_with_new_payload_b2_resets_b1_before_ledger_update(self) -> None:
-        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a, platform_kind="linux-proton",
+        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a,
                            staging_root=self.staging, check_processes=False)
         a_dxgi = (self.win64 / "dxgi.dll").read_bytes()
         a_ini = (self.win64 / "ReShade.ini").read_bytes()
@@ -725,7 +768,7 @@ class TestInstallerUpgrade(unittest.TestCase):
         (self.win64 / "dxgi.dll").write_bytes(b1_dxgi)
         led_b1 = {
             "schema_version": 1, "state": "installing", "pending_id": "c" * 32,
-            "platform_kind": "linux-proton", "base_root": str(self.base_b),
+            "platform_kind": HOST_KIND, "base_root": str(self.base_b),
             "win64_dir": str(self.win64), "wwmi_dir": str(self.wwmi),
             "previous_owner": str(self.base_a), "recovery_dir": str(rec_dir),
             "win64_files": [
@@ -734,7 +777,7 @@ class TestInstallerUpgrade(unittest.TestCase):
                  "previous_sha256": core.hashlib.sha256(a_dxgi).hexdigest(),
                  "recovery_backup": str(rec_dir / "dxgi.dll")},
                 {"relative": "ReShade.ini", "path": str(self.win64 / "ReShade.ini"),
-                 "sha256": core.hashlib.sha256(core.build_win64_stub_reshade_ini(core.format_engine_path(self.base_b, "linux-proton")).encode()).hexdigest(),
+                 "sha256": core.hashlib.sha256(core.build_win64_stub_reshade_ini(core.format_engine_path(self.base_b, HOST_KIND)).encode()).hexdigest(),
                  "size": len(a_ini), "previous_sha256": core.hashlib.sha256(a_ini).hexdigest(),
                  "recovery_backup": str(rec_dir / "ReShade.ini")},
             ],
@@ -752,20 +795,20 @@ class TestInstallerUpgrade(unittest.TestCase):
 
         with patch.object(core, "_write_new_file", side_effect=fail_first_swap):
             with self.assertRaisesRegex(OSError, "crash before B2 first swap"):
-                core.install_mount(src_b2, self.win64, self.wwmi, self.base_b, platform_kind="linux-proton",
+                core.install_mount(src_b2, self.win64, self.wwmi, self.base_b,
                                    staging_root=self.staging, check_processes=False)
 
         # Because B1 was reset to verified A BEFORE writing B2's ledger, Win64 matches A and B2 retry succeeds!
         self.assertEqual((self.win64 / "dxgi.dll").read_bytes(), a_dxgi)
-        res_ok = core.install_mount(src_b2, self.win64, self.wwmi, self.base_b, platform_kind="linux-proton",
+        res_ok = core.install_mount(src_b2, self.win64, self.wwmi, self.base_b,
                                     staging_root=self.staging, check_processes=False)
         self.assertEqual(res_ok["state"], "installed")
         self.assertEqual((self.win64 / "dxgi.dll").read_bytes(), b"DXGI_V106_B2_PAYLOAD")
 
     def test_rollback_revalidates_target_a_after_acquiring_locks(self) -> None:
-        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a, platform_kind="linux-proton",
+        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a,
                            staging_root=self.staging, check_processes=False)
-        core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b, platform_kind="linux-proton",
+        core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b,
                            staging_root=self.staging, check_processes=False)
         win64_2 = make_game(self.case / "Game2")
 
@@ -777,7 +820,7 @@ class TestInstallerUpgrade(unittest.TestCase):
             if not rebound["done"]:
                 rebound["done"] = True
                 # Simulate another process installing A to Game2 right before rollback acquires locks.
-                core.install_mount(self.src_a, win64_2, self.wwmi, self.base_a, platform_kind="linux-proton",
+                core.install_mount(self.src_a, win64_2, self.wwmi, self.base_a,
                                    staging_root=self.staging, check_processes=False)
             with orig_lock(*roots):
                 yield
@@ -804,9 +847,9 @@ class TestInstallerUpgrade(unittest.TestCase):
                 mock_path.assert_not_called()
 
     def test_rollback_swap_failure_restores_b_ledger_on_first_or_locked_second_file(self) -> None:
-        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a, platform_kind="linux-proton",
+        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a,
                            staging_root=self.staging, check_processes=False)
-        core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b, platform_kind="linux-proton",
+        core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b,
                            staging_root=self.staging, check_processes=False)
         b_dxgi = (self.win64 / "dxgi.dll").read_bytes()
         b_ini = (self.win64 / "ReShade.ini").read_bytes()
@@ -840,10 +883,10 @@ class TestInstallerUpgrade(unittest.TestCase):
 
     def test_rollback_blocks_uninstalling_a_until_b_finalizes_and_handles_stale_installed_a(self) -> None:
         # Subtest 1: Upgrade succeeded, but marking A migrated_to failed (A still says `installed` on SAME Win64).
-        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a, platform_kind="linux-proton",
+        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a,
                            staging_root=self.staging, check_processes=False)
         with patch.object(core, "_mark_previous_owner_migrated", return_value="readonly A warning"):
-            res_b = core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b, platform_kind="linux-proton",
+            res_b = core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b,
                                        staging_root=self.staging, check_processes=False)
         self.assertEqual(res_b["state"], "installed")
         self.assertEqual(json.loads((self.base_a / "runtime/install-ledger.json").read_text())["state"], "installed")
@@ -882,10 +925,10 @@ class TestInstallerUpgrade(unittest.TestCase):
         self.assertEqual(un_a["state"], "uninstalled")
 
     def test_stale_a_marked_inactive_before_rolling_back_so_mid_swap_crash_resumes(self) -> None:
-        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a, platform_kind="linux-proton",
+        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a,
                            staging_root=self.staging, check_processes=False)
         with patch.object(core, "_mark_previous_owner_migrated", return_value="readonly A warning"):
-            core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b, platform_kind="linux-proton",
+            core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b,
                                staging_root=self.staging, check_processes=False)
         self.assertEqual(json.loads((self.base_a / "runtime/install-ledger.json").read_text())["state"], "installed")
 
@@ -907,10 +950,47 @@ class TestInstallerUpgrade(unittest.TestCase):
         self.assertEqual(rb_ok["state"], "rolled_back")
         self.assertEqual(json.loads((self.base_a / "runtime/install-ledger.json").read_text())["state"], "installed")
 
-    def test_deleted_restored_from_dir_is_never_recreated_by_subsequent_rollback(self) -> None:
-        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a, platform_kind="linux-proton",
+    def test_legacy_rollback_prepares_target_before_changing_active_mount(self) -> None:
+        core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b,
                            staging_root=self.staging, check_processes=False)
-        core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b, platform_kind="linux-proton",
+        legacy = populate_source(self.case / "Legacy", "v1.0.2", "00001111", b"HOST_LEGACY")
+        (legacy / "wwmi_dx12.ini").write_text("[wwmi-dx12]\n", encoding="utf-8")
+        ledger = self.base_b / "runtime/install-ledger.json"
+        active = [ledger, *(self.win64 / name for name in core.BOOTSTRAP_FILES)]
+        original = [p.read_bytes() for p in active]
+        runtime = legacy / "runtime"
+        options = dict(target_root=legacy, staging_root=self.staging, check_processes=False)
+
+        core.rollback_mount(self.base_b, dry_run=True, **options)
+        self.assertFalse(runtime.exists())
+        self.assertEqual([p.read_bytes() for p in active], original)
+
+        # A target may have the old INI and host but no runtime or ledger.
+        # Failure to create the directory must precede any change to B.
+        mkdir = Path.mkdir
+
+        def deny_target(path, *args, **kwargs):
+            if path == runtime:
+                raise PermissionError("cannot prepare legacy runtime")
+            return mkdir(path, *args, **kwargs)
+
+        with patch.object(Path, "mkdir", deny_target):
+            with self.assertRaisesRegex(PermissionError, "cannot prepare legacy runtime"):
+                core.rollback_mount(self.base_b, **options)
+        self.assertFalse(runtime.exists())
+        self.assertEqual([p.read_bytes() for p in active], original)
+
+        result = core.rollback_mount(self.base_b, **options)
+        self.assertEqual(result["state"], "rolled_back")
+        self.assertEqual(core.load_install_ledger(legacy)["state"], "installed")
+        self.assertEqual(core.load_install_ledger(self.base_b)["state"], "uninstalled")
+        self.assertEqual((self.win64 / "dxgi.dll").read_bytes(), b"HOST_LEGACY")
+        self.assertEqual(core.inspect_mount_state(self.win64, legacy)[0], "installed")
+
+    def test_deleted_restored_from_dir_is_never_recreated_by_subsequent_rollback(self) -> None:
+        core.install_mount(self.src_a, self.win64, self.wwmi, self.base_a,
+                           staging_root=self.staging, check_processes=False)
+        core.install_mount(self.src_b, self.win64, self.wwmi, self.base_b,
                            staging_root=self.staging, check_processes=False)
         core.rollback_mount(self.base_b, staging_root=self.staging, check_processes=False)
 

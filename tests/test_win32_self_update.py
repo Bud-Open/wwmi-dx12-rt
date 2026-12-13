@@ -67,6 +67,53 @@ class Win32SelfUpdateWineTests(unittest.TestCase):
             timeout=60,
         )
 
+    def test_wine_legacy_rollback_prepares_target_before_switching_mount(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wwmi-win-rollback-") as tmp:
+            case = Path(tmp)
+            wp = case / "wineprefix"
+            wp.mkdir()
+            win64 = case / "Game/Client/Binaries/Win64"
+            win64.mkdir(parents=True)
+            (win64 / core.TARGET_SHIPPING_EXE).touch()
+            wwmi = core.init_wwmi_skeleton(case / "WWMI")
+            legacy = populate_win_release_dir(case / "OldA", "v1.0.2", "a" * 40, b"HOST_A")
+            (legacy / "wwmi_dx12.ini").write_text(
+                f"[wwmi-dx12]\nwwmi_dir={to_wine_path(wwmi)}\n", encoding="utf-8",
+            )
+            base = populate_win_release_dir(case / "ActiveB", "v1.0.5", "b" * 40, b"HOST_B")
+            exe = base / "WWMI-DX12-RT-Setup.exe"
+            shutil.copy2(SETUP_EXE, exe)
+            install = self.run_setup(exe, [
+                "--cli", "install", "--lang", "en",
+                "--game", to_wine_path(win64), "--wwmi", to_wine_path(wwmi),
+            ], wp)
+            self.assertEqual(install.returncode, 0, install.stdout + install.stderr)
+            ledger = base / "runtime/install-ledger.json"
+            self.assertEqual(json.loads(ledger.read_bytes())["state"], "installed")
+            active = [ledger, win64 / "dxgi.dll", win64 / "ReShade.ini"]
+            original = [path.read_bytes() for path in active]
+
+            # A valid legacy folder may have no ledger. If the ledger directory
+            # cannot be prepared, B must remain fully installed, not rolling_back.
+            args = ["--cli", "rollback", "--lang", "en", "--to", to_wine_path(legacy)]
+            runtime = legacy / "runtime"
+            self.assertFalse(runtime.exists())
+            runtime.write_bytes(b"not a directory")
+            denied = self.run_setup(exe, args, wp)
+            self.assertEqual(denied.returncode, 1, denied.stdout + denied.stderr)
+            self.assertEqual(runtime.read_bytes(), b"not a directory")
+            changed = [p.name for p, old in zip(active, original) if not p.is_file() or p.read_bytes() != old]
+            self.assertEqual(changed, [], denied.stdout + denied.stderr)
+
+            # With the obstruction moved aside, rollback must create A's ledger.
+            runtime.rename(case / "obstruction")
+            result = self.run_setup(exe, args, wp)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(json.loads((runtime / "install-ledger.json").read_bytes())["state"], "installed")
+            self.assertEqual(json.loads(ledger.read_bytes())["state"], "uninstalled")
+            self.assertEqual((win64 / "dxgi.dll").read_bytes(), b"HOST_A")
+            self.assertIn(to_wine_path(legacy), (win64 / "ReShade.ini").read_text(encoding="utf-8"))
+
     def test_wine_slot_self_update_tamper_reject_prefs_and_rollback(self) -> None:
         pkg = load_package_release()
         with tempfile.TemporaryDirectory(prefix="wwmi-win-su-") as tmp:

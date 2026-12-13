@@ -68,8 +68,12 @@ int main()
     {
         Gate                  g;
         std::atomic<bool>     stop{ false };
-        std::atomic<bool>     writer_mutating{ false };
-        std::atomic<uint64_t> violations{ 0 };
+        // Count only admitted readers. ActiveReaders() also includes
+        // attempts between increment and the second reloading check.
+        // -1 reserves the test catalog for the writer, independently of Gate.
+        std::atomic<int>      occupants{ 0 };
+        std::atomic<int>      ready{ 0 };
+        std::atomic<uint32_t> observed{ 0 };
         std::atomic<uint64_t> reader_reads{ 0 };
         std::atomic<uint64_t> reader_skips{ 0 };
         std::vector<uint32_t> shared_catalog(64, 1u);
@@ -79,6 +83,7 @@ int main()
         readers.reserve(kReaders);
         for (int t = 0; t < kReaders; ++t) {
             readers.emplace_back([&]() {
+                bool initial = true;
                 while (!stop.load(std::memory_order_relaxed)) {
                     Gate::ReadGuard rg(g);
                     if (!rg) {
@@ -86,37 +91,54 @@ int main()
                         std::this_thread::yield();
                         continue;
                     }
-                    if (writer_mutating.load(std::memory_order_acquire)) {
-                        violations.fetch_add(1, std::memory_order_relaxed);
+                    const int prior = occupants.fetch_add(1);
+                    assert(prior >= 0 && "reader entered during catalog mutation");
+                    if (initial) {
+                        initial = false;
+                        ++ready;
+                        // Hold all six guards until the writer closes the gate.
+                        while (!g.IsReloading()) std::this_thread::yield();
                     }
-                    const uint32_t first = shared_catalog.empty() ? 0u : shared_catalog[0];
-                    for (uint32_t v : shared_catalog) {
-                        if (v != first) {
-                            violations.fetch_add(1, std::memory_order_relaxed);
-                            break;
-                        }
-                    }
+                    assert(!shared_catalog.empty());
+                    const uint32_t first = shared_catalog.front();
+                    assert(shared_catalog.size() == (first == 1 ? 64u : first % 32 + 16));
+                    for (uint32_t v : shared_catalog) assert(v == first);
+                    observed.store(first, std::memory_order_relaxed);
+                    --occupants;
                     reader_reads.fetch_add(1, std::memory_order_relaxed);
                 }
             });
         }
 
+        while (ready.load() != kReaders) std::this_thread::yield();
         for (uint32_t cycle = 2; cycle <= 251; ++cycle) {
             g.BeginReload();
-            assert(g.ActiveReaders() == 0);
-            writer_mutating.store(true, std::memory_order_release);
+            // This must fail rather than wait if BeginReload returned early.
+            int expected = 0;
+            const bool exclusive = occupants.compare_exchange_strong(expected, -1);
+            assert(exclusive && "writer entered with admitted readers");
+            if (cycle == 2) {
+                while (!reader_skips.load()) std::this_thread::yield();
+            }
             shared_catalog.clear();
             shared_catalog.resize((cycle % 32) + 16, cycle);
-            writer_mutating.store(false, std::memory_order_release);
+            occupants.store(0);
             g.EndReload();
-            if ((cycle & 7u) == 0) std::this_thread::yield();
+            // Leave bursts of contended reloads, but require real readers
+            // to validate a new snapshot at each checkpoint.
+            if ((cycle & 7u) == 0 || cycle == 251) {
+                while (observed.load(std::memory_order_relaxed) != cycle)
+                    std::this_thread::yield();
+            }
         }
 
         stop.store(true, std::memory_order_release);
         for (auto& th : readers) th.join();
 
-        assert(violations.load() == 0);
-        assert(reader_reads.load() > 0);
+        assert(occupants.load() == 0);
+        assert(reader_reads.load() >= kReaders);
+        assert(reader_skips.load() > 0);
+        assert(shared_catalog == std::vector<uint32_t>(251 % 32 + 16, 251));
         assert(g.ActiveReaders() == 0);
     }
 

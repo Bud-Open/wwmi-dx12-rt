@@ -1,4 +1,5 @@
 """Tests for unified RT/non-RT F10 hot-reload quiescence gate and wiring."""
+import os
 import shutil
 import subprocess
 import tempfile
@@ -13,7 +14,7 @@ class CatalogReloadGateTests(unittest.TestCase):
     @unittest.skipUnless(COMPILER, "requires a host C++ compiler")
     def test_multithreaded_quiescence_gate(self):
         with tempfile.TemporaryDirectory() as td:
-            binary = Path(td) / "test_catalog_reload_gate"
+            binary = Path(td) / ("test_catalog_reload_gate.exe" if os.name == "nt" else "test_catalog_reload_gate")
             subprocess.run(
                 [
                     COMPILER,
@@ -30,7 +31,8 @@ class CatalogReloadGateTests(unittest.TestCase):
                 ],
                 check=True,
             )
-            res = subprocess.run([str(binary)], check=True, capture_output=True, text=True)
+            res = subprocess.run([str(binary)], capture_output=True, text=True, errors="replace", timeout=30)
+            self.assertEqual(res.returncode, 0, f"gate failed ({res.returncode}):\n{res.stdout}\n{res.stderr}")
             self.assertIn("OK", res.stdout)
 
     def test_unified_f10_and_reader_guards_wired(self):

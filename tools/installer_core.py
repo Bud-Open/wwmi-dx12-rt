@@ -4527,6 +4527,12 @@ def rollback_mount(
                     "Current Win64 bootstrap files are incomplete; repair or uninstall first.",
                 ))
 
+            # A legacy target need not have a runtime directory. Windows named
+            # mutexes, unlike Linux file locks, do not create it. Prepare only the
+            # verified target before changing the active ledger or either file.
+            target_ledger = _ledger_path(target_a)
+            target_ledger.parent.mkdir(exist_ok=True)
+
             # If target_a still carries a stale `installed` ledger (from an earlier read-only upgrade warning),
             # mark it inactive BEFORE writing B's `rolling_back` ledger or touching Win64 so any mid-swap crash
             # remains cleanly resumable (and if A is still unwritable, abort cleanly before mutating Win64).
@@ -4538,7 +4544,7 @@ def rollback_mount(
                     migrated_to=str(base_root),
                     migrated_at=_dt.datetime.now(_dt.timezone.utc).isoformat(),
                 )
-                _write_json(_ledger_path(target_a), stale_a)
+                _write_json(target_ledger, stale_a)
                 ledger_a = stale_a
 
             pending_id = uuid.uuid4().hex
@@ -4690,7 +4696,7 @@ def rollback_mount(
                 b_lod = ledger_b.get("user_engine_lod_guard")
                 if isinstance(b_lod, dict) and b_lod.get("action") in {"created", "appended_key"}:
                     restored_ledger_a["user_engine_lod_guard"] = dict(b_lod)
-            _write_json(_ledger_path(target_a), restored_ledger_a)
+            _write_json(target_ledger, restored_ledger_a)
 
             final_b = dict(restore_b_installed)
             final_b.update(

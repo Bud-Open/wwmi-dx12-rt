@@ -90,7 +90,13 @@ class MiniUnzipTests(unittest.TestCase):
             ):
                 zpath = Path(tmp) / "bad.zip"
                 with zipfile.ZipFile(zpath, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                    zf.writestr(bad_name, b"nope")
+                    # ZipInfo's constructor normalizes host separators on Windows.
+                    # Preserve the exact input and check what actually went on disk.
+                    entry = zipfile.ZipInfo(bad_name)
+                    entry.filename = bad_name
+                    zf.writestr(entry, b"nope", compress_type=zipfile.ZIP_DEFLATED)
+                with zipfile.ZipFile(zpath) as written:
+                    self.assertEqual(written.infolist()[0].orig_filename, bad_name)
                 res = self.run_harness(zpath, "WWMI-DX12-RT-win64")
                 self.assertNotEqual(res.returncode, 0, f"Expected reject for {bad_name}, got OK")
 

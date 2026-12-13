@@ -3488,6 +3488,17 @@ bool PerformRollback(const fs::path& raw_base, const fs::path& raw_target, std::
             throw std::runtime_error(TrA("当前 Win64 引导文件不完整，请先修复或卸载当前安装。",
                 "Current Win64 bootstrap files are incomplete; repair or uninstall first."));
 
+        // Legacy installs may not have a runtime folder. Fail before changing
+        // either ledger or the Win64 mount if the target cannot hold a ledger.
+        const fs::path journal_a = JournalPath(target_a);
+        const fs::path runtime_a = journal_a.parent_path();
+        fs::create_directory(runtime_a, ec);
+        if (ec || !fs::is_directory(runtime_a, ec))
+            throw std::runtime_error(std::string(TrA(
+                "无法创建旧版安装的账本目录，请检查路径和写入权限：",
+                "Cannot create the previous installation's ledger directory. Check the path and write permissions: ")) +
+                WideToUtf8(runtime_a.wstring()));
+
         // If target_a still carries a stale `installed` ledger (from an earlier read-only upgrade warning),
         // mark it inactive BEFORE writing B's `rolling_back` ledger or touching Win64 so mid-swap crashes stay resumable.
         if (!resuming_rollback && ledger_a.state == LedgerInfo::State::Installed) {
@@ -3504,7 +3515,7 @@ bool PerformRollback(const fs::path& raw_base, const fs::path& raw_target, std::
             if (!ledger_a.active_slot.empty())
                 stale_a << "  \"active_slot\": \"" << JsonEscape(Utf8ToWide(ledger_a.active_slot)) << "\",\n";
             stale_a << "  \"migrated_to\": \"" << JsonEscape(base.wstring()) << "\"\n}\n";
-            AtomicWrite(JournalPath(target_a), stale_a.str());
+            AtomicWrite(journal_a, stale_a.str());
             ledger_a.state = LedgerInfo::State::Uninstalled;
         }
 
@@ -3697,8 +3708,7 @@ bool PerformRollback(const fs::path& raw_base, const fs::path& raw_target, std::
         out_a << "\n  ],\n  \"extra_managed_files\": []";
         AppendUserEngineLodGuardJson(out_a, restored_lod_a);
         out_a << "\n}\n";
-        fs::create_directories(target_a / L"runtime", ec);
-        AtomicWrite(JournalPath(target_a), out_a.str());
+        AtomicWrite(journal_a, out_a.str());
 
         write_b_uninstalled();
 
