@@ -5126,6 +5126,49 @@ struct DibCanvas {
     }
 };
 
+HFONT CreateUiFont(int height, int weight, const wchar_t* face)
+{
+    return CreateFontW(-height, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, face);
+}
+
+const wchar_t* ChooseUiFace(int height)
+{
+    if (!g_zh_ui) return L"Segoe UI";
+
+    // GDI can silently substitute a Latin-only face for a missing family.
+    // Probe the actual selection once, without changing system font mappings.
+    constexpr const wchar_t* families[] = {
+        L"Microsoft YaHei UI", L"Microsoft YaHei", L"Noto Sans CJK SC",
+        L"Source Han Sans SC", L"WenQuanYi Zen Hei", L"SimSun",
+    };
+    constexpr wchar_t sample[] = L"游戏目录浏览安装";
+    std::array<WORD, std::size(sample) - 1> glyphs{};
+    const wchar_t* chosen = families[0];
+    HDC dc = CreateCompatibleDC(nullptr);
+    if (!dc) return chosen;
+    for (const auto* face : families) {
+        HFONT font = CreateUiFont(height, FW_NORMAL, face);
+        if (!font) continue;
+        HGDIOBJ old = SelectObject(dc, font);
+        bool supported = false;
+        if (old && old != HGDI_ERROR) {
+            const DWORD n = GetGlyphIndicesW(dc, sample, static_cast<int>(glyphs.size()),
+                glyphs.data(), GGI_MARK_NONEXISTING_GLYPHS);
+            supported = n == glyphs.size() && std::all_of(glyphs.begin(), glyphs.end(),
+                [](WORD glyph) { return glyph != 0 && glyph != 0xffff; });
+            SelectObject(dc, old);
+        }
+        DeleteObject(font);
+        if (supported) {
+            chosen = face;
+            break;
+        }
+    }
+    DeleteDC(dc);
+    return chosen;
+}
+
 void ApplyObsidianWindowChrome(HWND hwnd)
 {
     HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
@@ -6223,11 +6266,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (st->dpi == 0) st->dpi = 96;
         ApplyObsidianWindowChrome(hwnd);
 
-        const wchar_t* face = TrW(L"Microsoft YaHei UI", L"Segoe UI");
-        st->font_title   = CreateFontW(-st->sc(18), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, face);
-        st->font_bold    = CreateFontW(-st->sc(14), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, face);
-        st->font_regular = CreateFontW(-st->sc(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, face);
-        st->font_small   = CreateFontW(-st->sc(12), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, face);
+        const wchar_t* face = ChooseUiFace(st->sc(14));
+        st->font_title   = CreateUiFont(st->sc(18), FW_BOLD, face);
+        st->font_bold    = CreateUiFont(st->sc(14), FW_SEMIBOLD, face);
+        st->font_regular = CreateUiFont(st->sc(14), FW_NORMAL, face);
+        st->font_small   = CreateUiFont(st->sc(12), FW_NORMAL, face);
         st->font_mono    = CreateFontW(-st->sc(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
         st->brush_input  = CreateSolidBrush(ui_theme::kInputBg);
         st->live_hwnd    = std::make_shared<std::atomic<HWND>>(hwnd);
